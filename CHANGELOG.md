@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.12
+
+- Trigger a fresh Obsidian Community review after the source dependency installation error in 4.0.11.
+
 ## 4.0.11
 
 - Stop observing the entire document on mobile, removing the ruby DOM feedback loop that could repeatedly reload Android and iOS WebViews.
