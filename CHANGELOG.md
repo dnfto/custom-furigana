@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.0.11
+
+- Stop observing the entire document on mobile, removing the ruby DOM feedback loop that could repeatedly reload Android and iOS WebViews.
+- Run automatic Reading View work only in Dictionary mode and only for the active note near the viewport.
+- Keep authored ruby working while scrolling in Visible and Hidden modes through a separate bounded, dictionary-free viewport pass.
+- Bound mobile intersection targets, pending blocks, per-frame work, and ruby insertions so virtual scrolling cannot grow an unlimited queue.
+- Cancel stale Reading View work after note, tab, mode, settings, or plugin lifecycle changes.
+- Keep Live Preview dictionary analysis single-flight and skip hidden mobile editors.
+- Make long Japanese-line analysis linear instead of repeatedly copying suffixes and scanning unbounded compounds.
+- Avoid double-reading automatic dictionary shards on mobile and pause a timed-out shard for the rest of a five-minute cooldown.
+- Avoid rewriting the whole mobile document during plugin unload.
+
 ## 4.0.10
 
 - Prevent mobile startup stalls by avoiding forced rerenders of every Markdown tab.

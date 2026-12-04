@@ -5,6 +5,7 @@ import { parseHTML } from 'linkedom';
 import {
 	automaticRubyBase,
 	generatedRubySource,
+	generatedRubySourceSignature,
 	restoreGeneratedRuby,
 	unwrapAutomaticRuby,
 } from '../src/renderedRuby';
@@ -76,6 +77,18 @@ function test(name: string, run: () => void): void {
 	passed += 1;
 	console.log(`  rendered-ruby: ${name}`);
 }
+
+test('generated ruby keeps a stable source signature', () => {
+	const root = createRoot();
+	root.append('A', createRuby('auto'), createRuby('legacy'), createRuby('advanced'));
+	const generated = generatedRubySourceSignature(root, 7);
+
+	restoreGeneratedRuby(root);
+
+	assert.equal(root.textContent, 'A漢字漢字{かんじ}{漢字|かんじ}');
+	assert.equal(generatedRubySourceSignature(root, 7), generated);
+	assert.notEqual(generatedRubySourceSignature(root, 8), generated);
+});
 
 for (const [syntax, expected] of [
 	['auto', '漢字'],

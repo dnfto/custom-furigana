@@ -40,20 +40,13 @@ const MOBILE_CACHE_LIMIT = 12;
 const DESKTOP_CACHE_LIMIT = 32;
 const MOBILE_TEXT_CACHE_LIMIT = 160;
 const DESKTOP_TEXT_CACHE_LIMIT = 512;
-const FILE_RETRY_DELAY_MS = 750;
+const MOBILE_TEXT_CACHE_CHARACTER_LIMIT = 128_000;
+const MOBILE_SHARD_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
+const MOBILE_SEGMENT_YIELD_CHARACTERS = 256;
 const HAS_KANJI = /\p{Script=Han}/u;
 const KANJI_RUN = /[\p{Script=Han}々〆ヶ]+/gu;
 const JAPANESE_RUN =
 	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆ヶー]+/gu;
-
-function delay(milliseconds: number): Promise<void> {
-	return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
-}
-
-function isFileSystemTimeout(error: unknown): boolean {
-	const message = error instanceof Error ? error.message : String(error);
-	return /file system operation timed out/i.test(message);
-}
 
 async function decompress(binaryData: ArrayBuffer): Promise<ArrayBuffer> {
 	const stream = new Response(binaryData).body;
@@ -215,6 +208,7 @@ export function mergeCompoundAutomaticMatches(
 	for (let index = 0; index < sorted.length; index += 1) {
 		const first = sorted[index];
 		let surface = first.base;
+		let surfaceLength = [...first.base].length;
 		let best:
 			| { endIndex: number; surface: string; reading: string; level: JlptLevel }
 			| undefined;
@@ -223,6 +217,8 @@ export function mergeCompoundAutomaticMatches(
 			const previous = sorted[endIndex - 1];
 			const next = sorted[endIndex];
 			if (previous.end !== next.start) break;
+			surfaceLength += [...next.base].length;
+			if (surfaceLength > MAX_JLPT_VOCABULARY_LENGTH) break;
 			surface += next.base;
 			const reading = jlptReadingForText(surface);
 			if (!reading) continue;
@@ -256,10 +252,32 @@ export class AutoFuriganaEngine {
 	private readonly cache = new Map<number, AutoReadingShard>();
 	private readonly pending = new Map<number, Promise<AutoReadingShard>>();
 	private readonly textCache = new Map<string, AutoRubyMatch[]>();
+	private readonly failedMobileShards = new Map<number, number>();
+	private textCacheCharacters = 0;
+	private mobileAnnotationTail: Promise<void> = Promise.resolve();
+	private annotationGeneration = 0;
 
 	constructor(private readonly plugin: Plugin) {}
 
-	async annotateText(text: string, offset = 0): Promise<AutoRubyMatch[]> {
+	annotateText(text: string, offset = 0): Promise<AutoRubyMatch[]> {
+		if (!Platform.isMobileApp) return this.annotateTextNow(text, offset);
+		const generation = this.annotationGeneration;
+		const task = this.mobileAnnotationTail.then(async () => {
+			if (generation !== this.annotationGeneration) return [];
+			const result = await this.annotateTextNow(text, offset);
+			return generation === this.annotationGeneration ? result : [];
+		});
+		this.mobileAnnotationTail = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		return task;
+	}
+
+	private async annotateTextNow(
+		text: string,
+		offset = 0,
+	): Promise<AutoRubyMatch[]> {
 		if (!text || !HAS_KANJI.test(text)) return [];
 		const cacheKey = text;
 		const cached = this.textCache.get(cacheKey);
@@ -291,9 +309,16 @@ export class AutoFuriganaEngine {
 	}
 
 	clear(): void {
+		this.cancelPending();
 		this.cache.clear();
 		this.pending.clear();
 		this.textCache.clear();
+		this.failedMobileShards.clear();
+		this.textCacheCharacters = 0;
+	}
+
+	cancelPending(): void {
+		this.annotationGeneration += 1;
 	}
 
 	private rememberText(
@@ -310,14 +335,25 @@ export class AutoFuriganaEngine {
 						start: match.start - offset,
 						end: match.end - offset,
 					}));
+		if (Platform.isMobileApp && cacheKey.length > 4_096) return;
+		if (this.textCache.has(cacheKey)) {
+			this.textCache.delete(cacheKey);
+		} else {
+			this.textCacheCharacters += cacheKey.length;
+		}
 		this.textCache.set(cacheKey, relative);
 		const limit = Platform.isMobileApp
 			? MOBILE_TEXT_CACHE_LIMIT
 			: DESKTOP_TEXT_CACHE_LIMIT;
-		while (this.textCache.size > limit) {
+		while (
+			this.textCache.size > limit ||
+			(Platform.isMobileApp &&
+				this.textCacheCharacters > MOBILE_TEXT_CACHE_CHARACTER_LIMIT)
+		) {
 			const oldest = this.textCache.keys().next();
 			if (oldest.done) break;
 			this.textCache.delete(oldest.value);
+			this.textCacheCharacters -= oldest.value.length;
 		}
 	}
 
@@ -330,39 +366,62 @@ export class AutoFuriganaEngine {
 		absoluteStart: number,
 	): Promise<AutoRubyMatch[]> {
 		const matches: AutoRubyMatch[] = [];
-		let cursor = 0;
-		while (cursor < segment.length) {
-			const remaining = segment.slice(cursor);
-			const found = await this.lookupLongestPrefix(remaining);
+		const characters = [...segment];
+		let characterCursor = 0;
+		let utf16Cursor = 0;
+		let lastYieldCursor = 0;
+		while (characterCursor < characters.length) {
+			if (
+				Platform.isMobileApp &&
+				characterCursor - lastYieldCursor >= MOBILE_SEGMENT_YIELD_CHARACTERS
+			) {
+				await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+				lastYieldCursor = characterCursor;
+			}
+			const found = await this.lookupLongestPrefix(
+				characters,
+				characterCursor,
+			);
 			if (found) {
 				const [base, reading] = found;
+				const baseCharacterLength = [...base].length;
 				const resolvedReading = contextualReading(
 					base,
 					reading,
-					remaining.slice(base.length),
+					characters
+						.slice(
+							characterCursor + baseCharacterLength,
+							characterCursor + baseCharacterLength + 2,
+						)
+						.join(''),
 				);
 				if (resolvedReading) {
 					matches.push(
 						...alignAutomaticReading(
 							base,
 							resolvedReading,
-							absoluteStart + cursor,
+							absoluteStart + utf16Cursor,
 						),
 					);
 				}
-				cursor += base.length;
+				characterCursor += baseCharacterLength;
+				utf16Cursor += base.length;
 				continue;
 			}
-			cursor += [...remaining][0]?.length ?? 1;
+			utf16Cursor += characters[characterCursor]?.length ?? 1;
+			characterCursor += 1;
 		}
 		return matches;
 	}
 
-	private async lookupLongestPrefix(value: string): Promise<[string, string] | null> {
-		if (!value) return null;
-		const vocabularyCharacters = [...value].slice(
-			0,
-			MAX_JLPT_VOCABULARY_LENGTH,
+	private async lookupLongestPrefix(
+		characters: string[],
+		start: number,
+	): Promise<[string, string] | null> {
+		if (start >= characters.length) return null;
+		const vocabularyCharacters = characters.slice(
+			start,
+			start + MAX_JLPT_VOCABULARY_LENGTH,
 		);
 		// Multi-character JLPT words win (best quality); single characters are
 		// handled by the shard lookup below, see the note there
@@ -372,10 +431,10 @@ export class AutoFuriganaEngine {
 			if (reading && HAS_KANJI.test(surface)) return [surface, reading];
 		}
 
-		const shard = await this.loadShard(shardIndex(value));
-		const characters = [...value].slice(0, shard.maxLength);
-		for (let length = characters.length; length > 0; length -= 1) {
-			const surface = characters.slice(0, length).join('');
+		const shard = await this.loadShard(shardIndex(characters[start] ?? ''));
+		const shardCharacters = characters.slice(start, start + shard.maxLength);
+		for (let length = shardCharacters.length; length > 0; length -= 1) {
+			const surface = shardCharacters.slice(0, length).join('');
 			const reading = shard.entries[surface];
 			if (!reading || !HAS_KANJI.test(surface)) continue;
 
@@ -400,6 +459,10 @@ export class AutoFuriganaEngine {
 		}
 		const inFlight = this.pending.get(index);
 		if (inFlight) return inFlight;
+		const retryAt = this.failedMobileShards.get(index) ?? 0;
+		if (Platform.isMobileApp && retryAt > Date.now()) {
+			throw new Error('Automatic-reading shard is temporarily unavailable');
+		}
 
 		const promise = this.readShard(index);
 		this.pending.set(index, promise);
@@ -413,6 +476,14 @@ export class AutoFuriganaEngine {
 				this.cache.delete(oldest.value);
 			}
 			return shard;
+		} catch (error) {
+			if (Platform.isMobileApp) {
+				this.failedMobileShards.set(
+					index,
+					Date.now() + MOBILE_SHARD_FAILURE_COOLDOWN_MS,
+				);
+			}
+			throw error;
 		} finally {
 			this.pending.delete(index);
 		}
@@ -420,16 +491,9 @@ export class AutoFuriganaEngine {
 
 	private async readShard(index: number): Promise<AutoReadingShard> {
 		const relativePath = `auto/auto-${String(index).padStart(2, '0')}.json.gz`;
-		await ensureDataFile(this.plugin, relativePath, true);
+		await ensureDataFile(this.plugin, relativePath, !Platform.isMobileApp);
 		const path = `${this.plugin.manifest.dir}/dict/${relativePath}`;
-		let binaryData: ArrayBuffer;
-		try {
-			binaryData = await this.plugin.app.vault.adapter.readBinary(path);
-		} catch (error) {
-			if (!Platform.isMobileApp || !isFileSystemTimeout(error)) throw error;
-			await delay(FILE_RETRY_DELAY_MS);
-			binaryData = await this.plugin.app.vault.adapter.readBinary(path);
-		}
+		const binaryData = await this.plugin.app.vault.adapter.readBinary(path);
 		const decompressed = await decompress(binaryData);
 		return JSON.parse(new TextDecoder().decode(decompressed)) as AutoReadingShard;
 	}

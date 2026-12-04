@@ -81,4 +81,21 @@ assert.equal(merged.length, 1, 'adjacent matches merge');
 assert.equal(merged[0].base, '大人', 'merged base is the compound');
 assert.equal(merged[0].reading, 'おとな', 'merged reading is the compound reading');
 
-console.log(`automatic reading alignment passed (${splitCases.length} splits)`);
+// A giant visible line must scale with its length. The former implementation
+// copied the entire remaining suffix at every cursor and scanned every adjacent
+// match as a possible unbounded compound.
+const longText = '自分'.repeat(5_000);
+const stressEngine = new AutoFuriganaEngine({} as never);
+const stressStarted = performance.now();
+const stressMatches = await stressEngine.annotateText(longText);
+const stressElapsed = performance.now() - stressStarted;
+assert.equal(stressMatches.length, 5_000, 'long input keeps every known word');
+assert.equal(stressMatches.at(-1)?.end, longText.length, 'long input offsets stay exact');
+assert.ok(
+	stressElapsed < 2_000,
+	`long automatic reading stays bounded (${stressElapsed.toFixed(1)} ms)`,
+);
+
+console.log(
+	`automatic reading alignment passed (${splitCases.length} splits, long line ${stressElapsed.toFixed(1)} ms)`,
+);

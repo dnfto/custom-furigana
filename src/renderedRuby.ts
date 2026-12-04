@@ -27,6 +27,45 @@ export function generatedRubySource(ruby: HTMLElement): string {
 	return `${base}{${reading}}`;
 }
 
+/**
+ * Hash the renderer-owned source represented by a DOM subtree.
+ *
+ * Generated ruby is hashed as its original Markdown source, so replacing
+ * `漢字` with an automatic ruby (or `漢字{かんじ}` with an authored one)
+ * does not make the scheduler think that Obsidian rendered new content.
+ */
+export function generatedRubySourceSignature(
+	root: ParentNode,
+	revision: number,
+): string {
+	let hash = 0x811c9dc5;
+	let length = 0;
+	const append = (value: string): void => {
+		for (let index = 0; index < value.length; index += 1) {
+			hash ^= value.charCodeAt(index);
+			hash = Math.imul(hash, 0x01000193);
+			length += 1;
+		}
+	};
+	const visit = (node: Node): void => {
+		if (node.nodeType === Node.TEXT_NODE) {
+			append(node.nodeValue ?? '');
+			return;
+		}
+		if (node.nodeType === Node.ELEMENT_NODE) {
+			const element = node as HTMLElement;
+			if (element.matches('ruby.custom-furigana-ruby[data-syntax]')) {
+				append(generatedRubySource(element));
+				return;
+			}
+			if (element.matches('br, hr')) append('\n');
+		}
+		for (const child of Array.from(node.childNodes)) visit(child);
+	};
+	visit(root);
+	return `${revision}:${length}:${hash >>> 0}`;
+}
+
 export function unwrapAutomaticRuby(root: HTMLElement): void {
 	for (const ruby of Array.from(
 		root.querySelectorAll('ruby.custom-furigana-auto-ruby'),
