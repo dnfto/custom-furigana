@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const outputFolder = await mkdtemp(join(tmpdir(), 'custom-furigana-tests-'));
-const entryPoints = ['renderedText', 'renderedRuby', 'autoFurigana', 'settingsData'];
+const entryPoints = ['renderedText', 'renderedRuby', 'autoFurigana', 'settingsData', 'modeCommands', 'localDictionary'];
 
 try {
 	for (const entry of entryPoints) {

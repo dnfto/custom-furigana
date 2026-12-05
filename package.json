@@ -1,6 +1,6 @@
 {
   "name": "custom-furigana",
-  "version": "4.0.13",
+  "version": "4.0.14",
   "private": true,
   "description": "Automatic and authored Japanese furigana with JLPT colors and local dictionaries.",
   "author": "dnfto",
@@ -25,7 +25,7 @@
     "@codemirror/view": "^6.36.5",
     "@patdx/kuromoji": "1.0.4",
     "esbuild": "^0.25.0",
-    "esbuild-plugin-inline-worker": "0.1.1",
+    "fake-indexeddb": "^6.2.9",
     "linkedom": "^0.18.12",
     "obsidian": "^1.14.4",
     "typescript": "^5.8.2"

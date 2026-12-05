@@ -1,6 +1,5 @@
 import esbuild from 'esbuild';
 import { builtinModules } from 'node:module';
-import inlineWorkerPlugin from 'esbuild-plugin-inline-worker';
 
 const production = process.argv[2] === 'production';
 const external = [
@@ -23,7 +22,6 @@ const external = [
 const context = await esbuild.context({
   entryPoints: ['src/main.ts'],
   bundle: true,
-  plugins: [inlineWorkerPlugin()],
   external,
   format: 'cjs',
   target: 'es2021',

@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.14
+
+- Add separate Dictionary, Visible, and Hidden mode commands that can each have their own hotkey; keep the ribbon mode menu.
+- Avoid downloading, inflating, or indexing the full local dictionary at startup on desktop and mobile. Reuse an existing desktop lookup index when available, otherwise read only the needed small shard.
+- Load the desktop tokenizer only for a base-form lookup, serialize its large file reads, and release it after idle time.
+- Skip hidden editor tabs during refreshes, serialize settings saves for rapid mode switches, and ignore lookup results after unload.
+- Add regression tests for direct mode commands, zero-I/O dictionary activation, shard caching, existing indexes, and desktop inflected lookup.
+
 ## 4.0.13
 
 - Defer startup and mobile workspace view refreshes outside editor transactions, and isolate refresh failures so they cannot abort plugin activation.

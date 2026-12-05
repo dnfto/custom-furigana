@@ -15,10 +15,10 @@ export interface LocalDictionaryEntry {
 	}>;
 }
 
-export type DictionaryWorkerMessage =
-	| { type: 'needs-build' }
-	| { type: 'building' }
-	| { type: 'progress'; done: number; total: number }
-	| { type: 'ready' }
-	| { type: 'result'; requestId: number; entries: LocalDictionaryEntry[] }
-	| { type: 'error'; requestId?: number; message: string };
+export function isLocalDictionaryEntry(value: unknown): value is LocalDictionaryEntry {
+	return typeof value === 'object' && value !== null &&
+		'id' in value && typeof value.id === 'string' &&
+		'kanji' in value && Array.isArray(value.kanji) &&
+		'kana' in value && Array.isArray(value.kana) &&
+		'sense' in value && Array.isArray(value.sense);
+}

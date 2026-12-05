@@ -34,16 +34,17 @@ Authored ruby and every automatic JLPT level have separate Light and Dark theme 
 - **Look up selected Japanese locally and add furigana**: Searches the selection or the Japanese word under the cursor. Inflected words are analyzed and retried using their dictionary form.
 - **Add furigana manually to selected Japanese**
 - **Remove furigana from selection**
-- **Cycle furigana mode**
+- **Enable dictionary mode**
+- **Enable visible mode**
+- **Enable hidden mode**
 
 Mode, size, Light and Dark colors, automatic JLPT levels, Live Preview, and UI language can be changed under **Settings → Custom Furigana**. The UI supports Korean, English, and Japanese.
 
 ## Offline dictionaries
 
-The plugin downloads required dictionary data once from its GitHub Release, verifies every file with SHA-256, and stores it in the current vault's plugin `dict/` folder. It then works offline. Desktop downloads about 60 MB of dictionary and tokenizer data on first launch and builds the full search index.
+Dictionary data is loaded only when needed. Required files are downloaded from the GitHub Release, verified with SHA-256, and cached in the vault’s `dict/` folder. Cached files work offline. No full dictionary is decompressed or indexed at startup.
 
-Desktop uses the full search index and tokenizer. On iPhone, iPad, and Android, a low-memory mode is enabled automatically: the plugin does not decompress the entire dictionary at startup and loads only the small shard containing the searched term. For stability, mobile low-memory mode performs exact headword lookup.
-Automatic ruby and the mobile dictionary download and cache only the small shards they need.
+Both desktop and mobile use small lookup shards. Desktop can also reuse a completed search index from an earlier installation and loads the tokenizer only if an exact lookup misses and a base form is needed. The large tokenizer is released after two minutes without a morphological lookup. Mobile uses exact headword lookup. Automatic ruby uses its independent on-demand reading shards.
 
 ### Network use disclosure
 

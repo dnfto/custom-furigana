@@ -1,22 +1,16 @@
 import { TokenizerBuilder } from '@patdx/kuromoji';
 import { Platform, type Plugin } from 'obsidian';
 
-import DictionaryWorker from 'dictionary.worker';
-import {
-	type DictionaryWorkerMessage,
-	type LocalDictionaryEntry,
-} from './dictionaryTypes';
+import { isLocalDictionaryEntry, type LocalDictionaryEntry } from './dictionaryTypes';
+import { ExistingDictionaryIndex } from './existingDictionaryIndex';
 import { ensureDataFile } from './remoteData';
 
 export type { LocalDictionaryEntry } from './dictionaryTypes';
+export type DictionaryStatus = 'idle' | 'ready';
 
-export type DictionaryStatus =
-	| 'idle'
-	| 'downloading'
-	| 'loading-tokenizer'
-	| 'building-index'
-	| 'ready'
-	| 'error';
+type Tokenizer = Awaited<ReturnType<InstanceType<typeof TokenizerBuilder>['build']>>;
+type DictionaryShard = Record<string, LocalDictionaryEntry[]>;
+type KoreanDictionary = Record<string, { definitions: string[]; partsOfSpeech: string[] }>;
 
 interface LookupResult {
 	entries: LocalDictionaryEntry[];
@@ -24,12 +18,11 @@ interface LookupResult {
 }
 
 const DICTIONARY_VERSION = '3.6.2';
-const JMDICT_FILE = 'jmdict-eng-3.6.2.json.gz';
 const KOREAN_DICTIONARY_FILE = 'wiktionary-ja-ko-2026-10-01.json.gz';
-const MOBILE_SHARD_COUNT = 64;
+const LOOKUP_SHARD_COUNT = 64;
 const MOBILE_FILE_RETRY_DELAY_MS = 750;
-const DATA_FILES = [
-	JMDICT_FILE,
+const TOKENIZER_IDLE_MS = 120_000;
+const TOKENIZER_FILES = [
 	'base.dat.gz',
 	'cc.dat.gz',
 	'check.dat.gz',
@@ -43,6 +36,7 @@ const DATA_FILES = [
 	'unk_map.dat.gz',
 	'unk_pos.dat.gz',
 ];
+
 function decompressedArrayBuffer(binaryData: ArrayBuffer): Promise<ArrayBuffer> {
 	const stream = new Response(binaryData).body;
 	if (!stream) throw new Error('Could not read compressed dictionary file');
@@ -50,7 +44,7 @@ function decompressedArrayBuffer(binaryData: ArrayBuffer): Promise<ArrayBuffer> 
 }
 
 function delay(milliseconds: number): Promise<void> {
-	return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+	return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function isFileSystemTimeout(error: unknown): boolean {
@@ -58,140 +52,150 @@ function isFileSystemTimeout(error: unknown): boolean {
 	return /file system operation timed out/i.test(message);
 }
 
+/** kuromoji requests its files in parallel; serialize inflation to cap peak memory. */
 class VaultDictionaryLoader {
+	private tail: Promise<void> = Promise.resolve();
+
 	constructor(
 		private readonly plugin: Plugin,
 		private readonly dataFolder: string,
+		private readonly isStopped: () => boolean,
 	) {}
 
-	async loadArrayBuffer(file: string): Promise<ArrayBuffer> {
-		const binaryData = await this.plugin.app.vault.adapter.readBinary(
-			`${this.dataFolder}/${file}`,
-		);
-		return decompressedArrayBuffer(binaryData);
+	loadArrayBuffer(file: string): Promise<ArrayBuffer> {
+		const task = this.tail.then(async () => {
+			if (this.isStopped()) throw new Error('Dictionary stopped');
+			const binaryData = await this.plugin.app.vault.adapter.readBinary(`${this.dataFolder}/${file}`);
+			if (this.isStopped()) throw new Error('Dictionary stopped');
+			return decompressedArrayBuffer(binaryData);
+		});
+		this.tail = task.then(() => undefined, () => undefined);
+		return task;
 	}
 }
 
 export class LocalDictionary {
 	status: DictionaryStatus = 'idle';
-	lastError = '';
 	readonly isMobileMode = Platform.isMobileApp;
 
-	private worker: Worker | null = null;
-	private tokenizer: Awaited<ReturnType<InstanceType<typeof TokenizerBuilder>['build']>> | null = null;
-	private koreanDictionary: Record<
-		string,
-		{ definitions: string[]; partsOfSpeech: string[] }
-	> = {};
+	private stopped = false;
+	private readonly existingIndex = new ExistingDictionaryIndex(DICTIONARY_VERSION);
+	private tokenizer: Tokenizer | null = null;
+	private tokenizerPromise: Promise<Tokenizer | null> | null = null;
+	private tokenizerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+	private koreanDictionary: KoreanDictionary = {};
 	private koreanDictionaryPromise: Promise<void> | null = null;
-	private readonly mobileShardCache = new Map<
-		number,
-		Record<string, LocalDictionaryEntry[]>
-	>();
-	private nextRequestId = 1;
-	private readonly pending = new Map<
-		number,
-		{
-			resolve: (result: LocalDictionaryEntry[]) => void;
-			reject: (error: Error) => void;
-		}
-	>();
-	private readyResolver: (() => void) | null = null;
-	private readonly readyPromise = new Promise<void>((resolve) => {
-		this.readyResolver = resolve;
-	});
+	private readonly shardCache = new Map<number, DictionaryShard>();
+	private readonly pendingShards = new Map<number, Promise<DictionaryShard>>();
+	private shardTail: Promise<void> = Promise.resolve();
 
-	constructor(
-		private readonly plugin: Plugin,
-		private readonly onStatusChange: (status: DictionaryStatus) => void,
-	) {}
+	constructor(private readonly plugin: Plugin) {}
 
 	get dataFolder(): string {
 		return `${this.plugin.manifest.dir}/dict`;
 	}
 
-	async initialize(): Promise<void> {
-		try {
-			if (this.isMobileMode) {
-				this.setStatus('ready');
-				return;
-			}
-			await this.ensureDataFiles();
-			this.setStatus('loading-tokenizer');
-			const tokenizerPromise = new TokenizerBuilder({
-				loader: new VaultDictionaryLoader(this.plugin, this.dataFolder),
-			}).build();
-			const koreanDictionaryPromise = this.ensureKoreanDictionary();
-
-			const worker = new DictionaryWorker();
-			this.worker = worker;
-			worker.onmessage = (event: MessageEvent<DictionaryWorkerMessage>) =>
-				void this.handleWorkerMessage(event.data);
-			worker.onerror = (event) => this.fail(new Error(event.message));
-			worker.postMessage({ type: 'init', version: DICTIONARY_VERSION });
-
-			[this.tokenizer] = await Promise.all([
-				tokenizerPromise,
-				this.readyPromise,
-				koreanDictionaryPromise,
-			]);
-			this.setStatus('ready');
-		} catch (error) {
-			this.fail(error instanceof Error ? error : new Error(String(error)));
-		}
+	// Readiness means a lookup can start. No file, network, database or tokenizer
+	// work is needed to activate the plugin on either platform.
+	initialize(): void {
+		if (!this.stopped) this.status = 'ready';
 	}
 
 	destroy(): void {
-		this.worker?.terminate();
-		this.worker = null;
-		for (const pending of this.pending.values()) {
-			pending.reject(new Error('Dictionary stopped'));
-		}
-		this.pending.clear();
+		this.stopped = true;
+		this.status = 'idle';
+		this.existingIndex.close();
+		if (this.tokenizerIdleTimer !== null) clearTimeout(this.tokenizerIdleTimer);
+		this.tokenizerIdleTimer = null;
+		this.tokenizer = null;
+		this.koreanDictionary = {};
+		this.shardCache.clear();
+		this.pendingShards.clear();
 	}
 
 	async lookup(query: string): Promise<LookupResult> {
-		if (this.isMobileMode) {
-			if (this.status !== 'ready') {
-				throw new Error(`Dictionary is not ready (${this.status})`);
-			}
-			return {
-				entries: await this.mobileLookup(query),
-				matchedQuery: query,
-			};
-		}
-		if (this.status !== 'ready' || !this.worker) {
-			throw new Error(`Dictionary is not ready (${this.status})`);
-		}
+		this.assertReady();
+		const entries = await this.lookupExact(query);
+		this.assertReady();
+		if (entries.length || this.isMobileMode) return { entries, matchedQuery: query };
 
-		let entries = await this.workerLookup(query);
-		if (entries.length > 0) return { entries, matchedQuery: query };
-
-		const baseForm = this.getBaseForm(query);
+		const baseForm = await this.getBaseForm(query);
+		this.assertReady();
 		if (baseForm && baseForm !== query) {
-			entries = await this.workerLookup(baseForm);
-			if (entries.length > 0) return { entries, matchedQuery: baseForm };
+			const baseEntries = await this.lookupExact(baseForm);
+			this.assertReady();
+			if (baseEntries.length) return { entries: baseEntries, matchedQuery: baseForm };
 		}
-
 		return { entries: [], matchedQuery: query };
 	}
 
-	lookupKorean(term: string): {
-		definitions: string[];
-		partsOfSpeech: string[];
-	} | null {
+	private assertReady(): void {
+		if (this.stopped || this.status !== 'ready') throw new Error('Dictionary is not ready');
+	}
+
+	private async lookupExact(query: string): Promise<LocalDictionaryEntry[]> {
+		if (!this.isMobileMode) {
+			const entries = await this.existingIndex.lookup(query);
+			this.assertReady();
+			if (entries !== null) return entries;
+		}
+		return this.lookupShard(query);
+	}
+
+	// Only an explicit, unsuccessful desktop headword lookup needs morphology.
+	private ensureTokenizer(): Promise<Tokenizer | null> {
+		if (this.isMobileMode || this.stopped) return Promise.resolve(null);
+		if (this.tokenizer) return Promise.resolve(this.tokenizer);
+		this.tokenizerPromise ??= this.loadTokenizer().catch((error) => {
+			if (!this.stopped) console.warn('Custom Furigana tokenizer unavailable', error);
+			return null;
+		}).finally(() => { this.tokenizerPromise = null; });
+		return this.tokenizerPromise;
+	}
+
+	private async loadTokenizer(): Promise<Tokenizer | null> {
+		for (const file of TOKENIZER_FILES) {
+			if (this.stopped) return null;
+			await ensureDataFile(this.plugin, file);
+		}
+		if (this.stopped) return null;
+		const tokenizer = await new TokenizerBuilder({
+			loader: new VaultDictionaryLoader(this.plugin, this.dataFolder, () => this.stopped),
+		}).build();
+		if (this.stopped) return null;
+		this.tokenizer = tokenizer;
+		return tokenizer;
+	}
+
+	private async getBaseForm(query: string): Promise<string | null> {
+		const tokenizer = await this.ensureTokenizer();
+		if (!tokenizer || this.stopped) return null;
+		if (this.tokenizerIdleTimer !== null) clearTimeout(this.tokenizerIdleTimer);
+		this.tokenizerIdleTimer = setTimeout(() => {
+			this.tokenizer = null;
+			this.tokenizerIdleTimer = null;
+		}, TOKENIZER_IDLE_MS);
+		for (const token of tokenizer.tokenize(query)) {
+			const baseForm = token.basic_form;
+			if (baseForm && baseForm !== '*' && baseForm !== token.surface_form) return baseForm;
+		}
+		return null;
+	}
+
+	lookupKorean(term: string): { definitions: string[]; partsOfSpeech: string[] } | null {
 		const record = this.koreanDictionary[term];
-		if (!record || record.definitions.length === 0) return null;
+		if (!Array.isArray(record?.definitions) || record.definitions.length === 0) return null;
 		return {
 			definitions: [...record.definitions],
 			partsOfSpeech: [...record.partsOfSpeech],
 		};
 	}
 
-	async ensureKoreanDictionary(): Promise<void> {
-		if (this.koreanDictionaryPromise) return this.koreanDictionaryPromise;
-		this.koreanDictionaryPromise = this.loadKoreanDictionary().catch((error) => {
-			console.warn(
+	ensureKoreanDictionary(): Promise<void> {
+		if (this.stopped) return Promise.resolve();
+		this.koreanDictionaryPromise ??= this.loadKoreanDictionary().catch((error) => {
+			this.koreanDictionaryPromise = null;
+			if (!this.stopped) console.warn(
 				'Custom Furigana Korean dictionary is temporarily unavailable; continuing with English definitions',
 				error,
 			);
@@ -199,26 +203,13 @@ export class LocalDictionary {
 		return this.koreanDictionaryPromise;
 	}
 
-	private async ensureDataFiles(): Promise<void> {
-		for (const file of DATA_FILES) {
-			if (!(await this.plugin.app.vault.adapter.exists(`${this.dataFolder}/${file}`))) {
-				this.setStatus('downloading');
-			}
-			await ensureDataFile(this.plugin, file);
-		}
-	}
-
 	private async loadKoreanDictionary(): Promise<void> {
 		await ensureDataFile(this.plugin, KOREAN_DICTIONARY_FILE);
-		const path = `${this.dataFolder}/${KOREAN_DICTIONARY_FILE}`;
-		const binaryData = await this.readBinaryWithMobileRetry(path);
+		if (this.stopped) return;
+		const binaryData = await this.readBinaryWithMobileRetry(`${this.dataFolder}/${KOREAN_DICTIONARY_FILE}`);
 		const decompressed = await decompressedArrayBuffer(binaryData);
-		const payload = JSON.parse(new TextDecoder().decode(decompressed)) as {
-			entries?: Record<
-				string,
-				{ definitions: string[]; partsOfSpeech: string[] }
-			>;
-		};
+		if (this.stopped) return;
+		const payload = JSON.parse(new TextDecoder().decode(decompressed)) as { entries?: KoreanDictionary };
 		this.koreanDictionary = payload.entries ?? {};
 	}
 
@@ -228,113 +219,56 @@ export class LocalDictionary {
 		} catch (error) {
 			if (!this.isMobileMode || !isFileSystemTimeout(error)) throw error;
 			await delay(MOBILE_FILE_RETRY_DELAY_MS);
+			this.assertReady();
 			return this.plugin.app.vault.adapter.readBinary(path);
 		}
 	}
 
-	private mobileShardIndex(term: string): number {
+	private shardIndex(term: string): number {
 		let hash = 0x811c9dc5;
 		for (let index = 0; index < term.length; index += 1) {
 			hash ^= term.charCodeAt(index);
 			hash = Math.imul(hash, 0x01000193);
 		}
-		return (hash >>> 0) % MOBILE_SHARD_COUNT;
+		return (hash >>> 0) % LOOKUP_SHARD_COUNT;
 	}
 
-	private async mobileLookup(query: string): Promise<LocalDictionaryEntry[]> {
-		const shardIndex = this.mobileShardIndex(query);
-		let shard = this.mobileShardCache.get(shardIndex);
+	private async readShard(index: number): Promise<DictionaryShard> {
+		this.assertReady();
+		const relative = `mobile/jmdict-${String(index).padStart(2, '0')}.json.gz`;
+		await ensureDataFile(this.plugin, relative);
+		this.assertReady();
+		const binaryData = await this.readBinaryWithMobileRetry(`${this.dataFolder}/${relative}`);
+		const decompressed = await decompressedArrayBuffer(binaryData);
+		this.assertReady();
+		const payload = JSON.parse(new TextDecoder().decode(decompressed)) as { entries?: DictionaryShard };
+		return payload.entries ?? {};
+	}
+
+	private async lookupShard(query: string): Promise<LocalDictionaryEntry[]> {
+		const index = this.shardIndex(query);
+		let shard = this.shardCache.get(index);
 		if (!shard) {
-			const filename = `jmdict-${String(shardIndex).padStart(2, '0')}.json.gz`;
-			await ensureDataFile(this.plugin, `mobile/${filename}`);
-			const binaryData = await this.readBinaryWithMobileRetry(
-				`${this.dataFolder}/mobile/${filename}`,
-			);
-			const decompressed = await decompressedArrayBuffer(binaryData);
-			const payload = JSON.parse(new TextDecoder().decode(decompressed)) as {
-				entries?: Record<string, LocalDictionaryEntry[]>;
-			};
-			shard = payload.entries ?? {};
-			this.mobileShardCache.set(shardIndex, shard);
-			while (this.mobileShardCache.size > 1) {
-				const oldest = this.mobileShardCache.keys().next();
+			let pending = this.pendingShards.get(index);
+			if (!pending) {
+				pending = this.shardTail.then(() => this.readShard(index));
+				this.shardTail = pending.then(() => undefined, () => undefined);
+				this.pendingShards.set(index, pending);
+			}
+			try {
+				shard = await pending;
+			} finally {
+				if (this.pendingShards.get(index) === pending) this.pendingShards.delete(index);
+			}
+			this.assertReady();
+			this.shardCache.set(index, shard);
+			while (this.shardCache.size > 1) {
+				const oldest = this.shardCache.keys().next();
 				if (oldest.done) break;
-				this.mobileShardCache.delete(oldest.value);
+				this.shardCache.delete(oldest.value);
 			}
 		}
-		return shard[query] ?? [];
-	}
-
-	private async handleWorkerMessage(message: DictionaryWorkerMessage): Promise<void> {
-		switch (message.type) {
-			case 'needs-build': {
-				this.setStatus('building-index');
-				const binaryData = await this.plugin.app.vault.adapter.readBinary(
-					`${this.dataFolder}/${JMDICT_FILE}`,
-				);
-				this.worker?.postMessage(
-					{ type: 'build', binaryData, version: DICTIONARY_VERSION },
-					[binaryData],
-				);
-				break;
-			}
-			case 'building':
-			case 'progress':
-				this.setStatus('building-index');
-				break;
-			case 'ready':
-				this.readyResolver?.();
-				this.readyResolver = null;
-				break;
-			case 'result': {
-				const pending = this.pending.get(message.requestId);
-				if (!pending) break;
-				this.pending.delete(message.requestId);
-				pending.resolve(message.entries);
-				break;
-			}
-			case 'error': {
-				if (typeof message.requestId === 'number') {
-					const pending = this.pending.get(message.requestId);
-					this.pending.delete(message.requestId);
-					pending?.reject(new Error(message.message));
-				} else {
-					this.fail(new Error(message.message));
-				}
-				break;
-			}
-		}
-	}
-
-	private workerLookup(query: string): Promise<LocalDictionaryEntry[]> {
-		const worker = this.worker;
-		if (!worker) return Promise.reject(new Error('Dictionary worker is unavailable'));
-		const requestId = this.nextRequestId++;
-		return new Promise((resolve, reject) => {
-			this.pending.set(requestId, { resolve, reject });
-			worker.postMessage({ type: 'lookup', requestId, query });
-		});
-	}
-
-	private getBaseForm(query: string): string | null {
-		if (!this.tokenizer) return null;
-		const tokens = this.tokenizer.tokenize(query);
-		for (const token of tokens) {
-			const baseForm = token.basic_form;
-			if (baseForm && baseForm !== '*' && baseForm !== token.surface_form) return baseForm;
-		}
-		return null;
-	}
-
-	private setStatus(status: DictionaryStatus): void {
-		if (this.status === status) return;
-		this.status = status;
-		this.onStatusChange(status);
-	}
-
-	private fail(error: Error): void {
-		this.lastError = error.message;
-		this.setStatus('error');
-		console.error('Custom Furigana local dictionary error', error);
+		const entries = shard[query];
+		return Array.isArray(entries) ? entries.filter(isLocalDictionaryEntry) : [];
 	}
 }

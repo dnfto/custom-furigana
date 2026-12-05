@@ -37,10 +37,8 @@ import {
 	jlptReadingForText,
 	type JlptLevel,
 } from './jlptLevels';
-import {
-	LocalDictionary,
-	type DictionaryStatus,
-} from './localDictionary';
+import { LocalDictionary } from './localDictionary';
+import { createModeCommands, MODE_OPTIONS, type FuriganaMode } from './modeCommands';
 import { annotateWithFurigana } from './readingAlignment';
 import {
 	renderedBlockContainsRawRuby,
@@ -61,7 +59,6 @@ import { normalizeRubySize, readStoredSettings } from './settingsData';
 export { annotateWithFurigana } from './readingAlignment';
 export { normalizeRubySize } from './settingsData';
 
-type FuriganaMode = 'dictionary' | 'visible' | 'hidden';
 type RubySyntax = 'legacy' | 'advanced';
 type RubySource = RubySyntax | 'auto';
 
@@ -1283,6 +1280,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 	settingsRevision = 0;
 	autoFurigana!: AutoFuriganaEngine;
 	private readonly dictionaryCache = new Map<string, DictionaryCandidate[]>();
+	private settingsSaveTail: Promise<void> = Promise.resolve();
 	private localDictionary!: LocalDictionary;
 	private settingTab!: CustomFuriganaSettingTab;
 	private ribbonButton: HTMLElement | null = null;
@@ -1324,21 +1322,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 	}
 
 	dictionaryStatusText(): string {
-		if (this.localDictionary?.status === 'ready' && this.localDictionary.isMobileMode) {
-			return this.t('statusReadyMobile');
-		}
-		const statusKeys: Record<DictionaryStatus, TranslationKey> = {
-			idle: 'statusIdle',
-			downloading: 'statusDownloading',
-			'loading-tokenizer': 'statusLoadingTokenizer',
-			'building-index': 'statusBuildingIndex',
-			ready: 'statusReady',
-			error: 'statusError',
-		};
-		const text = this.t(statusKeys[this.localDictionary?.status ?? 'idle']);
-		return this.localDictionary?.lastError
-			? `${text}: ${this.localDictionary.lastError}`
-			: text;
+		return this.t(this.localDictionary?.status === 'ready' ? 'statusReadyOnDemand' : 'statusIdle');
 	}
 
 	updateCommandNames(): void {
@@ -1452,15 +1436,12 @@ export default class CustomFuriganaPlugin extends Plugin {
 			}),
 		});
 
-		this.localizedCommands.push({
-			nameKey: 'commandToggle',
-			command: this.addCommand({
-			id: 'toggle-furigana-always-visible',
-			name: this.t('commandToggle'),
-			icon: 'book-open',
-			callback: () => void this.cycleFuriganaMode(),
-			}),
-		});
+		for (const { nameKey, command } of createModeCommands(
+			(key) => this.t(key),
+			(mode) => this.setFuriganaMode(mode),
+		)) {
+			this.localizedCommands.push({ nameKey, command: this.addCommand(command) });
+		}
 
 		this.registerEvent(
 			this.app.workspace.on('editor-menu', (menu, editor) => {
@@ -1483,13 +1464,8 @@ export default class CustomFuriganaPlugin extends Plugin {
 			}),
 		);
 
-		this.localDictionary = new LocalDictionary(this, (status) => {
-			this.dictionaryCache.clear();
-			if (this.settingTab?.containerEl.isConnected) this.settingTab.update();
-			if (status === 'ready') new Notice(this.t('dictionaryReady'));
-			if (status === 'error') new Notice(this.t('dictionaryError'));
-		});
-		void this.localDictionary.initialize();
+		this.localDictionary = new LocalDictionary(this);
+		this.localDictionary.initialize();
 		this.registerDomEvent(
 			document,
 			'scroll',
@@ -1629,11 +1605,20 @@ export default class CustomFuriganaPlugin extends Plugin {
 	async saveAndApplySettings(): Promise<void> {
 		this.resetReadingWork();
 		this.settingsRevision += 1;
-		await this.saveData(this.settings);
+		const snapshot = {
+			...this.settings,
+			autoLevelEnabled: { ...this.settings.autoLevelEnabled },
+			lightAutoColors: { ...this.settings.lightAutoColors },
+			darkAutoColors: { ...this.settings.darkAutoColors },
+		};
+		const save = this.settingsSaveTail.then(() => this.saveData(snapshot));
+		this.settingsSaveTail = save.then(() => undefined, () => undefined);
+		await save;
+		if (this.isUnloading) return;
 		this.dictionaryCache.clear();
 		this.applySettings();
 		this.updateModeButton();
-		this.refreshViews();
+		this.scheduleViewRefresh();
 	}
 
 	private applySettings(): void {
@@ -1719,7 +1704,6 @@ export default class CustomFuriganaPlugin extends Plugin {
 				previewMode?: { rerender?: (force?: boolean) => void };
 			};
 			if (
-				Platform.isMobileApp &&
 				!view.containerEl?.closest('.workspace-leaf.mod-active') &&
 				view.containerEl?.getClientRects().length === 0
 			) {
@@ -2206,21 +2190,11 @@ export default class CustomFuriganaPlugin extends Plugin {
 
 	private openModeMenu(event: MouseEvent): void {
 		const menu = new Menu();
-		for (const mode of ['dictionary', 'visible', 'hidden'] as const) {
-			const titleKey: Record<FuriganaMode, TranslationKey> = {
-				dictionary: 'modeDictionary',
-				visible: 'modeVisible',
-				hidden: 'modeHidden',
-			};
-			const icon: Record<FuriganaMode, string> = {
-				dictionary: 'book-open',
-				visible: 'eye',
-				hidden: 'eye-off',
-			};
+		for (const { mode, labelKey, icon } of MODE_OPTIONS) {
 			menu.addItem((item) =>
 				item
-					.setTitle(this.t(titleKey[mode]))
-					.setIcon(icon[mode])
+					.setTitle(this.t(labelKey))
+					.setIcon(icon)
 					.setChecked(this.settings.mode === mode)
 					.onClick(() => void this.setFuriganaMode(mode)),
 			);
@@ -2232,6 +2206,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 		if (this.settings.mode === mode) return;
 		this.settings.mode = mode;
 		await this.saveAndApplySettings();
+		if (this.isUnloading || this.settings.mode !== mode) return;
 		const noticeKey: Record<FuriganaMode, TranslationKey> = {
 			dictionary: 'modeDictionaryNotice',
 			visible: 'modeVisibleNotice',
@@ -2240,11 +2215,6 @@ export default class CustomFuriganaPlugin extends Plugin {
 		new Notice(this.t(noticeKey[mode]));
 	}
 
-	private async cycleFuriganaMode(): Promise<void> {
-		const modes: FuriganaMode[] = ['dictionary', 'visible', 'hidden'];
-		const index = modes.indexOf(this.settings.mode);
-		await this.setFuriganaMode(modes[(index + 1) % modes.length]);
-	}
 
 	private updateModeButton(): void {
 		if (!this.ribbonButton) return;
@@ -2296,12 +2266,14 @@ export default class CustomFuriganaPlugin extends Plugin {
 		try {
 			new Notice(this.t('lookupInProgress', { query }), 1800);
 			const candidates = await this.searchDictionary(query);
+			if (this.isUnloading) return;
 			if (candidates.length === 0) {
 				new Notice(this.t('notFound', { query }));
 				return;
 			}
 			new DictionaryModal(this, editor, query, candidates).open();
 		} catch (error) {
+			if (this.isUnloading) return;
 			console.error('Custom Furigana dictionary lookup failed', error);
 			new Notice(this.t('lookupFailed'));
 		}
