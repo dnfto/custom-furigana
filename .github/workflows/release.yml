@@ -20,6 +20,8 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
       - run: npm run build
       - name: Verify release version
         run: |

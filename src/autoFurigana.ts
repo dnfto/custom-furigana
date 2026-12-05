@@ -7,6 +7,7 @@ import {
 	MAX_JLPT_VOCABULARY_LENGTH,
 	type JlptLevel,
 } from './jlptLevels';
+import { alignKanjiReading } from './readingAlignment';
 import { ensureDataFile } from './remoteData';
 
 export interface AutoRubyMatch {
@@ -27,14 +28,6 @@ interface TextSegment {
 	index: number;
 }
 
-interface KanjiBlock {
-	text: string;
-	start: number;
-	end: number;
-	/** Kana that follows this kanji block (for the last block: the okurigana) */
-	anchorAfter: string;
-}
-
 const AUTO_SHARD_COUNT = 64;
 const MOBILE_CACHE_LIMIT = 12;
 const DESKTOP_CACHE_LIMIT = 32;
@@ -44,7 +37,6 @@ const MOBILE_TEXT_CACHE_CHARACTER_LIMIT = 128_000;
 const MOBILE_SHARD_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 const MOBILE_SEGMENT_YIELD_CHARACTERS = 256;
 const HAS_KANJI = /\p{Script=Han}/u;
-const KANJI_RUN = /[\p{Script=Han}々〆ヶ]+/gu;
 const JAPANESE_RUN =
 	/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆ヶー]+/gu;
 
@@ -75,112 +67,16 @@ function fallbackSegments(text: string): TextSegment[] {
 	return segments;
 }
 
-function kanjiBlocks(surface: string): KanjiBlock[] {
-	const runs = [...surface.matchAll(new RegExp(KANJI_RUN.source, 'gu'))].map(
-		(match) => ({
-			text: match[0],
-			start: match.index ?? 0,
-			end: (match.index ?? 0) + match[0].length,
-		}),
-	);
-	return runs.map((run, index) => ({
-		...run,
-		anchorAfter: normalizeKana(
-			surface.slice(run.end, runs[index + 1]?.start ?? surface.length),
-		),
-	}));
-}
-
-/**
- * Split "surface + full reading" into one reading per kanji block.
- *
- * The previous version located the okurigana anchor with a forward `indexOf`,
- * which breaks as soon as the kana also starts the kanji's own reading:
- * 勢い / いきおい matched on the leading い, produced an empty block reading
- * and the whole word was dropped. This version:
- * 1. matches the trailing okurigana from the end of the reading (endsWith),
- *    so 勢い becomes いきお + い;
- * 2. backtracks over internal kana anchors, so every kanji block keeps at
- *    least one kana and the remaining reading still covers the rest.
- *
- * Returns null when no trustworthy kanji-only split exists. Automatic ruby
- * must then be skipped rather than covering kana with an incomplete reading.
- */
-function splitBlockReadings(
-	surface: string,
-	normalizedReading: string,
-): string[] | null {
-	const blocks = kanjiBlocks(surface);
-	if (blocks.length === 0) return null;
-
-	const leadingKana = normalizeKana(surface.slice(0, blocks[0].start));
-	let cursor = 0;
-	if (leadingKana) {
-		if (!normalizedReading.startsWith(leadingKana)) return null;
-		cursor = leadingKana.length;
-	}
-
-	const readings: string[] = [];
-
-	const search = (index: number, readingCursor: number): boolean => {
-		const block = blocks[index];
-		const isLast = index === blocks.length - 1;
-
-		if (isLast) {
-			const anchor = block.anchorAfter;
-			if (anchor) {
-				if (!normalizedReading.endsWith(anchor)) return false;
-				const end = normalizedReading.length - anchor.length;
-				if (end <= readingCursor) return false;
-				readings[index] = normalizedReading.slice(readingCursor, end);
-				return true;
-			}
-			if (normalizedReading.length <= readingCursor) return false;
-			readings[index] = normalizedReading.slice(readingCursor);
-			return true;
-		}
-
-		const anchor = block.anchorAfter;
-		if (!anchor) return false;
-
-		for (
-			let at = normalizedReading.indexOf(anchor, readingCursor + 1);
-			at >= readingCursor + 1;
-			at = normalizedReading.indexOf(anchor, at + 1)
-		) {
-			// Every remaining kanji block needs at least one kana
-			if (normalizedReading.length - (at + anchor.length) < blocks.length - index - 1) {
-				continue;
-			}
-			readings[index] = normalizedReading.slice(readingCursor, at);
-			if (search(index + 1, at + anchor.length)) return true;
-		}
-		return false;
-	};
-
-	if (!search(0, cursor)) return null;
-	return readings;
-}
-
 export function alignAutomaticReading(
 	surface: string,
 	reading: string,
 	offset = 0,
 ): AutoRubyMatch[] {
-	const blocks = kanjiBlocks(surface);
-	if (blocks.length === 0) return [];
-
-	const normalizedReading = normalizeKana(reading);
-	if (!normalizedReading) return [];
-	const readings = splitBlockReadings(surface, normalizedReading);
-	if (!readings) return [];
-
 	const jlptLevel = jlptLevelForText(surface);
-	return blocks.map((block, index) => ({
+	return alignKanjiReading(surface, normalizeKana(reading)).map((block) => ({
+		...block,
 		start: offset + block.start,
 		end: offset + block.end,
-		base: block.text,
-		reading: readings[index],
 		jlptLevel,
 	}));
 }
@@ -441,13 +337,20 @@ export class AutoFuriganaEngine {
 			// Trust the tokenizer dictionary for single characters, except when the
 			// JLPT table has the complete version of the same reading (shard 煙 →
 			// けむ, JLPT 煙 → けむり).
-			const jlptReading = normalizeKana(jlptReadingForText(surface) ?? '');
-			if (jlptReading.length > reading.length && jlptReading.startsWith(reading)) {
+			const shardReading = normalizeKana(reading);
+			const jlptReading = length === 1
+				? normalizeKana(jlptReadingForText(surface) ?? '')
+				: '';
+			if (shardReading && jlptReading.length > shardReading.length && jlptReading.startsWith(shardReading)) {
 				return [surface, jlptReading];
 			}
 			return [surface, reading];
 		}
-		return null;
+		// A vocabulary entry should not disappear merely because the shard
+		// contains no reading for that single kanji.
+		const surface = characters[start] ?? '';
+		const reading = jlptReadingForText(surface);
+		return reading && HAS_KANJI.test(surface) ? [surface, reading] : null;
 	}
 
 	private async loadShard(index: number): Promise<AutoReadingShard> {

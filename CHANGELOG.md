@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.13
+
+- Defer startup and mobile workspace view refreshes outside editor transactions, and isolate refresh failures so they cannot abort plugin activation.
+- Recover from temporarily unreadable settings or invalid saved ruby sizes without overwriting the saved settings file on startup.
+- Share okurigana alignment between automatic and manual furigana, including `勢い`, `言い訳` and `思いつく`.
+- Prefer a complete JLPT reading when a single-kanji shard reading is a shorter prefix (e.g. `煙 → けむり`), without overriding distinct readings like `魂 → たましい`.
+- Add regression coverage for issue #2 against the released reading shards and for settings load recovery.
+
 ## 4.0.12
 
 - Trigger a fresh Obsidian Community review after the source dependency installation error in 4.0.11.

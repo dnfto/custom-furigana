@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import {
 	AutoFuriganaEngine,
 	alignAutomaticReading,
 	mergeCompoundAutomaticMatches,
 } from '../src/autoFurigana';
+import { annotateWithFurigana } from '../src/readingAlignment';
 
 function split(surface: string, reading: string): string {
 	return alignAutomaticReading(surface, reading)
@@ -49,6 +52,112 @@ for (const [name, surface, reading, expected] of splitCases) {
 
 // Kanji-only mode must not stretch an incomplete reading over leading kana.
 assert.equal(split('お茶', 'ちゃ'), '', 'unmatched leading kana yields no kanji split');
+
+// Manual dictionary insertion and the automatic engine share the same
+// alignment; user-authored kana script and the original inflected text remain.
+for (const [surface, dictionaryWord, reading, expected] of [
+	['勢い', '勢い', 'いきおい', '勢{いきお}い'],
+	['勢い', '勢い', 'イキオイ', '勢{イキオ}い'],
+	['言い訳', '言い訳', 'いいわけ', '言{い}い訳{わけ}'],
+	['思いつく', '思いつく', 'おもいつく', '思{おも}いつく'],
+	['お金', 'お金', 'おかね', 'お金{かね}'],
+	['書いて', '書く', 'かく', '書{か}いて'],
+	['言い言', '言い言', 'いいこと', '言{い}い言{こと}'],
+	['漢字', '漢字', 'カンジ', '漢字{カンジ}'],
+	['お茶', 'お茶', 'ちゃ', 'お茶{ちゃ}'],
+	['勢い', '勢い', 'とき', '{勢い|とき}'],
+]) {
+	assert.equal(annotateWithFurigana(surface, dictionaryWord, reading), expected);
+}
+
+// Regression for issue #2: test lookup as well as alignment. These small
+// fixtures reproduce entries and shard indices from the released data, so
+// selecting the wrong source (e.g. 煙 → けむ or 魂 → こん) cannot pass.
+const lookupCases: Array<[number, string, string, string]> = [
+	[37, '勢い', 'いきおい', '勢:いきお'],
+	[20, '煙', 'けむ', '煙:けむり'],
+	[20, '煙り', 'けむり', '煙:けむ'],
+	[20, '煙る', 'けむる', '煙:けむ'],
+	[31, '言い訳', 'いいわけ', '言:い|訳:わけ'],
+	[8, '思いつく', 'おもいつく', '思:おも'],
+	[54, '迷子', 'まいご', '迷子:まいご'],
+	[29, '塊', 'かたまり', '塊:かたまり'],
+	[5, '魂', 'たましい', '魂:たましい'],
+	[54, '雷', 'かみなり', '雷:かみなり'],
+	[54, '氷', 'こおり', '氷:こおり'],
+	[22, '志', 'こころざし', '志:こころざし'],
+	[39, '釘', 'くぎ', '釘:くぎ'],
+	[33, '躾', 'しつけ', '躾:しつけ'],
+	[2, '厳しい', 'きびしい', '厳:きび'],
+	[5, '狂う', 'くるう', '狂:くる'],
+	[39, '拘る', 'かかわる', '拘:かかわ'],
+	[54, '強い', 'つよい', '強:つよ'],
+	[47, '走る', 'はしる', '走:はし'],
+];
+
+type FixtureShard = { maxLength: number; entries: Record<string, string> };
+const fixtureShards = new Map<number, FixtureShard>();
+for (const [index, surface, reading] of lookupCases) {
+	const shard = fixtureShards.get(index) ?? { maxLength: 0, entries: {} };
+	shard.maxLength = Math.max(shard.maxLength, [...surface].length);
+	shard.entries[surface] = reading;
+	fixtureShards.set(index, shard);
+}
+
+async function assertLookups(lookupEngine: AutoFuriganaEngine): Promise<void> {
+	for (const [, surface, , expected] of lookupCases) {
+		const matches = await lookupEngine.annotateText(surface, 10);
+		assert.equal(
+			matches.map(({ base, reading }) => `${base}:${reading}`).join('|'),
+			expected,
+			`automatic lookup: ${surface}`,
+		);
+		for (const match of matches) {
+			assert.equal(surface.slice(match.start - 10, match.end - 10), match.base);
+		}
+	}
+}
+
+const fixtureEngine = new AutoFuriganaEngine({} as never);
+(fixtureEngine as unknown as { readShard(index: number): Promise<FixtureShard> }).readShard =
+	async (index) => fixtureShards.get(index) ?? { maxLength: 0, entries: {} };
+await assertLookups(fixtureEngine);
+
+// Also check normalized prefixes and known single-kanji vocabulary missing from
+// the shard entirely. This must not replace a distinct shard reading.
+const missingEngine = new AutoFuriganaEngine({} as never);
+(missingEngine as unknown as { readShard(index: number): Promise<FixtureShard> }).readShard =
+	async () => ({ maxLength: 1, entries: { 煙: 'ケム', 魂: 'タマシイ' } });
+for (const [surface, expected] of [
+	['煙', 'けむり'],
+	['魂', 'たましい'],
+	['塊', 'かたまり'],
+]) {
+	assert.equal((await missingEngine.annotateText(surface))[0]?.reading, expected);
+}
+
+// Developers can rerun the same cases on the full installed dictionary data:
+// CUSTOM_FURIGANA_TEST_PLUGIN_DIR=... npm test
+const pluginDir = process.env.CUSTOM_FURIGANA_TEST_PLUGIN_DIR;
+if (pluginDir) {
+	const realEngine = new AutoFuriganaEngine({
+		manifest: { dir: pluginDir, id: 'custom-furigana-test' },
+		app: {
+			vault: {
+				adapter: {
+					exists: async (path: string) => existsSync(path),
+					readBinary: async (path: string) => {
+						const bytes = readFileSync(path);
+						return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+					},
+				},
+			},
+		},
+	} as never);
+	assert.ok(existsSync(join(pluginDir, 'dict', 'auto')));
+	await assertLookups(realEngine);
+	console.log(`verified actual dictionary shards (${lookupCases.length} issue #2 lookups)`);
+}
 
 // The bounded text cache stores relative positions and must safely reuse the
 // same reading at any visible-range offset.

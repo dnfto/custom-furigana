@@ -28,7 +28,6 @@ import {
 import { AutoFuriganaEngine, type AutoRubyMatch } from './autoFurigana';
 import {
 	deduplicateDictionaryCandidates,
-	normalizeKana,
 	uniqueDictionaryStrings,
 	type DictionaryCandidate,
 } from './dictionaryCandidates';
@@ -42,6 +41,7 @@ import {
 	LocalDictionary,
 	type DictionaryStatus,
 } from './localDictionary';
+import { annotateWithFurigana } from './readingAlignment';
 import {
 	renderedBlockContainsRawRuby,
 	renderedTextParts,
@@ -55,6 +55,11 @@ import {
 	restoreGeneratedRuby,
 	unwrapAutomaticRuby,
 } from './renderedRuby';
+
+import { normalizeRubySize, readStoredSettings } from './settingsData';
+
+export { annotateWithFurigana } from './readingAlignment';
+export { normalizeRubySize } from './settingsData';
 
 type FuriganaMode = 'dictionary' | 'visible' | 'hidden';
 type RubySyntax = 'legacy' | 'advanced';
@@ -147,23 +152,6 @@ function createDefaultSettings(): FuriganaSettings {
 	};
 }
 
-const CSS_LENGTH_PATTERN =
-	/^(?:\d+(?:\.\d+)?|\.\d+)(?:px|em|rem|%|pt|pc|in|cm|mm|q|ch|ex|cap|ic|lh|rlh|vw|vh|vi|vb|vmin|vmax)$/iu;
-const UNITLESS_LENGTH_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)$/u;
-
-export function normalizeRubySize(value: string | number): string | null {
-	if (typeof value === 'number') {
-		return Number.isFinite(value) && value > 0 ? `${value}em` : null;
-	}
-
-	const trimmed = value.trim().toLowerCase();
-	if (UNITLESS_LENGTH_PATTERN.test(trimmed)) {
-		return Number.parseFloat(trimmed) > 0 ? `${trimmed}px` : null;
-	}
-	if (!CSS_LENGTH_PATTERN.test(trimmed)) return null;
-	return Number.parseFloat(trimmed) > 0 ? trimmed : null;
-}
-
 function currentAccentHex(): string {
 	const value = getComputedStyle(document.body)
 		.getPropertyValue('--interactive-accent')
@@ -186,7 +174,6 @@ function currentAccentHex(): string {
 }
 
 const JAPANESE_WORD = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆ヶー]+/gu;
-const HAN_BLOCK = /[\p{Script=Han}々〆ヶ]+/gu;
 const LEGACY_RUBY = /([\p{Script=Han}々〆ヶ]+)\{([^{}|\n]+)\}/gu;
 const ADVANCED_RUBY = /\{([^{}|\n]+)\|([^{}\n]+)\}/gu;
 
@@ -234,78 +221,6 @@ export function extractRuby(
 		if (result.length >= limit) break;
 	}
 	return result;
-}
-
-interface KanjiReading {
-	base: string;
-	reading: string;
-}
-
-function extractKanjiReadings(surface: string, reading: string): KanjiReading[] {
-	const blocks = [...surface.matchAll(HAN_BLOCK)];
-	if (blocks.length === 0) return [];
-
-	const normalizedReading = normalizeKana(reading);
-	const result: KanjiReading[] = [];
-	let readingCursor = 0;
-
-	for (let index = 0; index < blocks.length; index += 1) {
-		const block = blocks[index];
-		const blockEnd = (block.index ?? 0) + block[0].length;
-		const nextBlockStart = blocks[index + 1]?.index ?? surface.length;
-		const kanaAnchor = normalizeKana(surface.slice(blockEnd, nextBlockStart));
-		let readingEnd = normalizedReading.length;
-
-		if (kanaAnchor) {
-			const anchorIndex = normalizedReading.indexOf(kanaAnchor, readingCursor);
-			if (anchorIndex < readingCursor) return [];
-			readingEnd = anchorIndex;
-		}
-
-		const blockReading = reading.slice(readingCursor, readingEnd);
-		if (!blockReading) return [];
-		result.push({ base: block[0], reading: blockReading });
-		readingCursor = readingEnd + kanaAnchor.length;
-	}
-
-	return result;
-}
-
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export function annotateWithFurigana(
-	original: string,
-	dictionaryWord: string,
-	reading: string,
-): string {
-	const mappings = extractKanjiReadings(dictionaryWord, reading);
-	let annotated = original;
-	let replacementCount = 0;
-
-	for (const { base, reading: blockReading } of mappings) {
-		const pattern = new RegExp(escapeRegExp(base), 'u');
-		if (!pattern.test(annotated)) continue;
-		annotated = annotated.replace(pattern, `${base}{${blockReading}}`);
-		replacementCount += 1;
-	}
-
-	if (replacementCount > 0) return annotated;
-
-	const directMappings = extractKanjiReadings(original, reading);
-	if (directMappings.length > 0) {
-		annotated = original;
-		for (const mapping of directMappings) {
-			annotated = annotated.replace(
-				new RegExp(escapeRegExp(mapping.base), 'u'),
-				`${mapping.base}{${mapping.reading}}`,
-			);
-		}
-		return annotated;
-	}
-
-	return `{${original}|${reading}}`;
 }
 
 function stripFurigana(text: string): string {
@@ -1371,6 +1286,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 	private localDictionary!: LocalDictionary;
 	private settingTab!: CustomFuriganaSettingTab;
 	private ribbonButton: HTMLElement | null = null;
+	private viewRefreshTimer: number | null = null;
 	private readingViewTimer: number | null = null;
 	private mobileAuthoredTimer: number | null = null;
 	private readingViewObserver: MutationObserver | null = null;
@@ -1591,25 +1507,34 @@ export default class CustomFuriganaPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on('active-leaf-change', () => {
 				this.resetReadingWork();
-				if (Platform.isMobileApp) this.refreshViews();
+				if (Platform.isMobileApp) this.scheduleViewRefresh();
 				else this.queueReadingViewProcessing();
 			}),
 		);
 		this.registerEvent(
 			this.app.workspace.on('file-open', () => {
 				this.resetReadingWork();
-				if (Platform.isMobileApp) this.refreshViews();
+				if (Platform.isMobileApp) this.scheduleViewRefresh();
 				else this.queueReadingViewProcessing();
 			}),
 		);
 		this.app.workspace.onLayoutReady(() => {
-			this.startReadingViewObserver();
-			this.refreshViews();
+			if (this.isUnloading) return;
+			try {
+				this.startReadingViewObserver();
+			} catch (error) {
+				console.warn('Custom Furigana could not start the Reading View observer', error);
+			}
+			this.scheduleViewRefresh();
 		});
 	}
 
 	onunload(): void {
 		this.isUnloading = true;
+		if (this.viewRefreshTimer !== null) {
+			window.clearTimeout(this.viewRefreshTimer);
+			this.viewRefreshTimer = null;
+		}
 		this.readingEpoch += 1;
 		if (this.readingViewTimer !== null) {
 			window.clearTimeout(this.readingViewTimer);
@@ -1664,7 +1589,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 			rubyScope?: string;
 			rubySize?: string | number;
 		};
-		const saved = ((await this.loadData()) ?? {}) as LegacySettings;
+		const saved = (await readStoredSettings(() => this.loadData())) as LegacySettings;
 		const {
 			displayMode: _legacyDisplayMode,
 			rubyColor: legacyRubyColor,
@@ -1675,7 +1600,12 @@ export default class CustomFuriganaPlugin extends Plugin {
 		this.settings = {
 			...defaults,
 			...current,
-			mode: saved.mode ?? 'visible',
+			uiLanguage: saved.uiLanguage === 'en' || saved.uiLanguage === 'ja' || saved.uiLanguage === 'ko'
+				? saved.uiLanguage
+				: defaults.uiLanguage,
+			mode: saved.mode === 'dictionary' || saved.mode === 'hidden' || saved.mode === 'visible'
+				? saved.mode
+				: defaults.mode,
 			rubySize:
 				normalizeRubySize(saved.rubySize ?? defaults.rubySize) ??
 				defaults.rubySize,
@@ -1766,6 +1696,21 @@ export default class CustomFuriganaPlugin extends Plugin {
 		this.observedReadingRoots.clear();
 	}
 
+	/** The layout-ready callback can run synchronously during plugin onload,
+	 * and file/leaf events may arrive during an editor transaction. */
+	private scheduleViewRefresh(): void {
+		if (this.isUnloading || this.viewRefreshTimer !== null) return;
+		this.viewRefreshTimer = window.setTimeout(() => {
+			this.viewRefreshTimer = null;
+			if (this.isUnloading) return;
+			try {
+				this.refreshViews();
+			} catch (error) {
+				console.warn('Custom Furigana view refresh failed', error);
+			}
+		}, 0);
+	}
+
 	private refreshViews(): void {
 		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
 			const view = leaf.view as {
@@ -1780,9 +1725,15 @@ export default class CustomFuriganaPlugin extends Plugin {
 			) {
 				continue;
 			}
-			const editorView = view.editor?.cm;
-			if (editorView && !editorView.composing) editorView.dispatch({});
-			if (!Platform.isMobileApp) view.previewMode?.rerender?.(true);
+			try {
+				const editorView = view.editor?.cm;
+				if (editorView && !editorView.composing) editorView.dispatch({});
+				if (!Platform.isMobileApp) view.previewMode?.rerender?.(true);
+			} catch (error) {
+				// A stale or updating Markdown view must not abort plugin startup
+				// or stop the remaining views from refreshing.
+				console.warn('Custom Furigana could not refresh a Markdown view', error);
+			}
 		}
 		if (Platform.isMobileApp && this.settings.mode !== 'dictionary') {
 			for (const preview of Array.from(
