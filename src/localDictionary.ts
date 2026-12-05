@@ -44,7 +44,7 @@ function decompressedArrayBuffer(binaryData: ArrayBuffer): Promise<ArrayBuffer> 
 }
 
 function delay(milliseconds: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, milliseconds));
+	return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
 function isFileSystemTimeout(error: unknown): boolean {
@@ -82,7 +82,7 @@ export class LocalDictionary {
 	private readonly existingIndex = new ExistingDictionaryIndex(DICTIONARY_VERSION);
 	private tokenizer: Tokenizer | null = null;
 	private tokenizerPromise: Promise<Tokenizer | null> | null = null;
-	private tokenizerIdleTimer: ReturnType<typeof setTimeout> | null = null;
+	private tokenizerIdleTimer: number | null = null;
 	private koreanDictionary: KoreanDictionary = {};
 	private koreanDictionaryPromise: Promise<void> | null = null;
 	private readonly shardCache = new Map<number, DictionaryShard>();
@@ -105,7 +105,7 @@ export class LocalDictionary {
 		this.stopped = true;
 		this.status = 'idle';
 		this.existingIndex.close();
-		if (this.tokenizerIdleTimer !== null) clearTimeout(this.tokenizerIdleTimer);
+		if (this.tokenizerIdleTimer !== null) window.clearTimeout(this.tokenizerIdleTimer);
 		this.tokenizerIdleTimer = null;
 		this.tokenizer = null;
 		this.koreanDictionary = {};
@@ -170,8 +170,8 @@ export class LocalDictionary {
 	private async getBaseForm(query: string): Promise<string | null> {
 		const tokenizer = await this.ensureTokenizer();
 		if (!tokenizer || this.stopped) return null;
-		if (this.tokenizerIdleTimer !== null) clearTimeout(this.tokenizerIdleTimer);
-		this.tokenizerIdleTimer = setTimeout(() => {
+		if (this.tokenizerIdleTimer !== null) window.clearTimeout(this.tokenizerIdleTimer);
+		this.tokenizerIdleTimer = window.setTimeout(() => {
 			this.tokenizer = null;
 			this.tokenizerIdleTimer = null;
 		}, TOKENIZER_IDLE_MS);

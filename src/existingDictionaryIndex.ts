@@ -23,7 +23,7 @@ export class ExistingDictionaryIndex {
 
 	constructor(
 		private readonly dictionaryVersion: string,
-		private readonly getFactory: () => IDBFactory | undefined = () => globalThis.indexedDB,
+		private readonly getFactory: () => IDBFactory | undefined = () => window.indexedDB,
 	) {}
 
 	/** null means use a shard; an empty array means a valid index had no match. */
@@ -39,7 +39,7 @@ export class ExistingDictionaryIndex {
 			const ids = storedIds.filter((id): id is string => typeof id === 'string');
 			if (ids.length === 0) return [];
 			const entries = db.transaction(ENTRIES, 'readonly').objectStore(ENTRIES);
-			const results = await Promise.all(ids.map((id) => requestResult(entries.get(id))));
+			const results = await Promise.all(ids.map((id) => requestResult<unknown>(entries.get(id))));
 			const valid = results.filter(isLocalDictionaryEntry);
 			return valid.length ? valid : null;
 		} catch {
@@ -81,10 +81,10 @@ export class ExistingDictionaryIndex {
 					return;
 				}
 				settled = true;
-				clearTimeout(timer);
+				window.clearTimeout(timer);
 				resolve(value);
 			};
-			const timer = setTimeout(() => finish(null), OPEN_TIMEOUT_MS);
+			const timer = window.setTimeout(() => finish(null), OPEN_TIMEOUT_MS);
 			try {
 				const request = factory.open(DB_NAME, DB_VERSION);
 				request.onupgradeneeded = () => {
@@ -107,7 +107,7 @@ export class ExistingDictionaryIndex {
 			}
 			const transaction = db.transaction([META, ENTRIES], 'readonly');
 			const [version, count] = await Promise.all([
-				requestResult(transaction.objectStore(META).get('dictionary-version')),
+				requestResult<unknown>(transaction.objectStore(META).get('dictionary-version')),
 				requestResult(transaction.objectStore(ENTRIES).count()),
 			]);
 			if (this.closed || version !== this.dictionaryVersion || count === 0) {

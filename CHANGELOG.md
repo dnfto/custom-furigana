@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0.15
+
+- Use Obsidian-compatible window APIs for dictionary timers and existing index access, including popout windows.
+- Tighten IndexedDB result types and keep the on-demand startup and mode command behavior introduced in 4.0.14.
+
 ## 4.0.14
 
 - Add separate Dictionary, Visible, and Hidden mode commands that can each have their own hotkey; keep the ribbon mode menu.

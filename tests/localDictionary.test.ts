@@ -27,7 +27,10 @@ const fixtures = new Map([
 ]);
 
 function setFactory(factory: IDBFactory) {
-	Object.defineProperty(globalThis, 'indexedDB', { value: factory, configurable: true, writable: true });
+	Object.defineProperty(globalThis, 'window', {
+		value: { indexedDB: factory, setTimeout, clearTimeout },
+		configurable: true, writable: true,
+	});
 }
 function makePlugin() {
 	const reads: string[] = [];
