@@ -90,6 +90,20 @@ test('generated ruby keeps a stable source signature', () => {
 	assert.notEqual(generatedRubySourceSignature(root, 8), generated);
 });
 
+test('reusing a render root with raw braces invalidates the rendered-state signature', () => {
+	const root = createRoot();
+	root.append(createRuby('legacy'), createRuby('auto'));
+	const source = generatedRubySourceSignature(root, 2);
+	const authored = generatedRubySourceSignature(root, 2, 'authored');
+	const all = generatedRubySourceSignature(root, 2, 'all');
+	unwrapAutomaticRuby(root);
+	assert.equal(generatedRubySourceSignature(root, 2, 'authored'), authored);
+	assert.notEqual(generatedRubySourceSignature(root, 2, 'all'), all);
+	restoreGeneratedRuby(root);
+	assert.equal(generatedRubySourceSignature(root, 2), source);
+	assert.notEqual(generatedRubySourceSignature(root, 2, 'authored'), authored);
+});
+
 for (const [syntax, expected] of [
 	['auto', '漢字'],
 	['legacy', '漢字{かんじ}'],

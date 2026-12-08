@@ -37,6 +37,7 @@ export function generatedRubySource(ruby: HTMLElement): string {
 export function generatedRubySourceSignature(
 	root: ParentNode,
 	revision: number,
+	renderedState: 'source' | 'all' | 'authored' = 'source',
 ): string {
 	let hash = 0x811c9dc5;
 	let length = 0;
@@ -55,6 +56,12 @@ export function generatedRubySourceSignature(
 		if (node.nodeType === Node.ELEMENT_NODE) {
 			const element = node as HTMLElement;
 			if (element.matches('ruby.custom-furigana-ruby[data-syntax]')) {
+				// Source identity alone cannot tell whether Obsidian restored raw braces
+				// into a reused render node. Include a marker for rendered ruby when
+				// checking the current DOM, keeping the original source hash stable.
+				if (renderedState === 'all' || (renderedState === 'authored' && element.dataset.syntax !== 'auto')) {
+					append(`\0ruby:${element.dataset.syntax}\0`);
+				}
 				append(generatedRubySource(element));
 				return;
 			}

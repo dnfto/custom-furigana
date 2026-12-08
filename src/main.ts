@@ -213,7 +213,7 @@ export function extractRuby(
 	const result: RubyMatch[] = [];
 	let furthestEnd = -1;
 	for (const candidate of matches) {
-		if (candidate.end <= furthestEnd) continue;
+		if (candidate.start < furthestEnd) continue;
 		result.push(candidate);
 		furthestEnd = candidate.end;
 		if (result.length >= limit) break;
@@ -251,7 +251,8 @@ function createRubyElement(
 function replaceRenderedMatches(
 	parts: RenderedTextPart[],
 	matches: RubyMatch[],
-): void {
+): number {
+	let replaced = 0;
 	for (const match of [...matches].reverse()) {
 		const startPart = parts.find(
 			(part) => match.start >= part.start && match.start < part.end,
@@ -259,14 +260,20 @@ function replaceRenderedMatches(
 		const endPart = parts.find(
 			(part) => match.end > part.start && match.end <= part.end,
 		);
-		if (!startPart?.node.isConnected || !endPart?.node.isConnected) continue;
+		// Obsidian may invoke postprocessors on a detached render fragment.
+		// A detached Text node is valid as long as it still belongs to the
+		// same render tree; isConnected is not a prerequisite for DOM Range.
+		if (!startPart?.node.parentNode || !endPart?.node.parentNode ||
+			startPart.node.getRootNode() !== endPart.node.getRootNode()) continue;
 
-		const range = document.createRange();
+		const range = startPart.node.ownerDocument.createRange();
 		range.setStart(startPart.node, match.start - startPart.start);
 		range.setEnd(endPart.node, match.end - endPart.start);
 		range.deleteContents();
 		range.insertNode(createRubyElement(match));
+		replaced += 1;
 	}
+	return replaced;
 }
 function renderAuthoredRuby(
 	root: HTMLElement,
@@ -279,8 +286,9 @@ function renderAuthoredRuby(
 		const remaining = limit - rendered;
 		const matches = extractRuby(text, 0, remaining + 1);
 		const selected = matches.slice(0, remaining);
-		replaceRenderedMatches(parts, selected);
-		rendered += selected.length;
+		const replaced = replaceRenderedMatches(parts, selected);
+		rendered += replaced;
+		if (replaced !== selected.length) return { rendered, truncated: true };
 		if (selected.length < matches.length) return { rendered, truncated: true };
 	}
 	return { rendered, truncated: false };
@@ -460,49 +468,13 @@ function isNearReadingViewport(root: HTMLElement): boolean {
 
 function mobileViewportReadingRoots(preview: HTMLElement): HTMLElement[] {
 	if (!preview.isConnected || preview.getClientRects().length === 0) return [];
+	// Obsidian mounts only the rendered sections. Enumerate those actual
+	// blocks, including short paragraphs and list items between sample points.
 	const roots = new Set<HTMLElement>();
-	if (typeof document.elementsFromPoint !== 'function') return [];
-	const width =
-		window.innerWidth || document.documentElement.clientWidth || 1;
-	const height =
-		window.innerHeight || document.documentElement.clientHeight || 1;
-	const rect = preview.getBoundingClientRect();
-	const left = Math.max(0, rect.left);
-	const right = Math.min(width, rect.right);
-	const top = Math.max(0, rect.top);
-	const bottom = Math.min(height, rect.bottom);
-	if (right <= left || bottom <= top) return [];
-	for (const xRatio of [0.2, 0.5, 0.8]) {
-		const x = Math.max(
-			0,
-			Math.min(width - 1, left + (right - left) * xRatio),
-		);
-		for (const yRatio of [0.05, 0.2, 0.4, 0.6, 0.8, 0.95]) {
-			const y = Math.max(
-				0,
-				Math.min(height - 1, top + (bottom - top) * yRatio),
-			);
-			for (const element of document.elementsFromPoint(x, y)) {
-				if (!element.instanceOf(HTMLElement) || !preview.contains(element)) {
-					continue;
-				}
-				const root = canonicalReadingRoot(element);
-				if (!preview.contains(root) || root === preview) continue;
-				roots.add(root);
-				let previous = root.previousElementSibling;
-				let next = root.nextElementSibling;
-				for (let distance = 0; distance < 2; distance += 1) {
-					if (previous?.instanceOf(HTMLElement)) {
-						if (hasRenderedBlockClass(previous)) roots.add(previous);
-						previous = previous.previousElementSibling;
-					}
-					if (next?.instanceOf(HTMLElement)) {
-						if (hasRenderedBlockClass(next)) roots.add(next);
-						next = next.nextElementSibling;
-					}
-				}
-			}
-		}
+	for (const block of renderedBlockRoots(preview)) {
+		const root = canonicalReadingRoot(block);
+		if (root === preview || !preview.contains(root) || isEditableCodeMirrorContent(root)) continue;
+		if (isNearReadingViewport(root)) roots.add(root);
 	}
 	return [...roots];
 }
@@ -571,13 +543,7 @@ function buildDecorations(
 
 	for (const range of visibleTextRanges(view)) {
 		const { from, text } = range;
-		for (const match of extractRuby(
-			text,
-			from,
-			Platform.isMobileApp
-				? MOBILE_AUTHORED_RUBY_LIMIT_PER_ROOT
-				: Number.POSITIVE_INFINITY,
-		)) {
+		for (const match of extractRuby(text, from)) {
 			collected.set(`${match.start}:${match.end}`, match);
 		}
 	}
@@ -620,7 +586,7 @@ function buildDecorations(
 			);
 		} else {
 			// Authored ruby is real markup in the note, so hide the braces to show it
-			if (cursorTouchesMatch(view, match)) continue;
+			if (view.hasFocus && cursorTouchesMatch(view, match)) continue;
 			builder.add(
 				match.start,
 				match.end,
@@ -657,6 +623,7 @@ function createLivePreviewExtension(plugin: CustomFuriganaPlugin) {
 		class implements PluginValue {
 			decorations: DecorationSet = Decoration.none;
 			private revision = -1;
+			private livePreview = false;
 			private renderingEpoch = -1;
 			private timer: number | null = null;
 			private composing = false;
@@ -697,6 +664,8 @@ function createLivePreviewExtension(plugin: CustomFuriganaPlugin) {
 					update.docChanged ||
 					manualSelectionChange ||
 					update.viewportChanged ||
+					update.focusChanged ||
+					this.livePreview !== Boolean(view.state.field(editorLivePreviewField, false)) ||
 					this.revision !== plugin.settingsRevision ||
 					this.renderingEpoch !== plugin.captureRenderingEpoch()
 				) {
@@ -732,6 +701,8 @@ function createLivePreviewExtension(plugin: CustomFuriganaPlugin) {
 
 			private rebuild(view: EditorView): void {
 				this.revision = plugin.settingsRevision;
+				this.livePreview = Boolean(view.state.field(editorLivePreviewField, false));
+				if (!this.livePreview) this.appliedAutomatic = [];
 				this.renderingEpoch = plugin.captureRenderingEpoch();
 				this.decorations = buildDecorations(
 					view,
@@ -756,6 +727,7 @@ function createLivePreviewExtension(plugin: CustomFuriganaPlugin) {
 				this.clearTimer();
 				if (
 					plugin.settings.mode !== 'dictionary' ||
+					!this.livePreview ||
 					!plugin.settings.livePreview ||
 					(Platform.isMobileApp &&
 						!view.dom.closest('.workspace-leaf.mod-active'))
@@ -1351,6 +1323,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 	private settingTab!: CustomFuriganaSettingTab;
 	private ribbonButton: HTMLElement | null = null;
 	private viewRefreshTimer: number | null = null;
+	private viewRefreshForcePreview = false;
 	private readingViewTimer: number | null = null;
 	private mobileAuthoredTimer: number | null = null;
 	private readingViewObserver: MutationObserver | null = null;
@@ -1363,10 +1336,6 @@ export default class CustomFuriganaPlugin extends Plugin {
 	private readonly observedReadingRoots = new Set<HTMLElement>();
 	private readonly readingRootSignatures = new WeakMap<HTMLElement, string>();
 	private readonly authoredRootSignatures = new WeakMap<HTMLElement, string>();
-	private readonly readingViewPreparedRevisions = new WeakMap<
-		HTMLElement,
-		number
-	>();
 	private readonly localizedCommands: Array<{
 		command: Command;
 		nameKey: TranslationKey;
@@ -1409,6 +1378,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 				? canonicalReadingRoot(element)
 				: element;
 			if (Platform.isMobileApp) {
+				this.queueMobileAuthoredViewportProcessing();
 				const preview = renderedRoot.matches('.markdown-preview-view')
 					? renderedRoot
 					: renderedRoot.closest<HTMLElement>('.markdown-preview-view');
@@ -1432,21 +1402,9 @@ export default class CustomFuriganaPlugin extends Plugin {
 			}
 			const prepared = this.prepareRenderedFurigana(renderedRoot);
 			if (prepared) {
-				this.readingViewPreparedRevisions.set(
-					renderedRoot,
-					this.settingsRevision,
-				);
-				if (Platform.isMobileApp && !isBroadRenderedContainer(renderedRoot)) {
-					this.authoredRootSignatures.set(
-						renderedRoot,
-						generatedRubySourceSignature(
-							renderedRoot,
-							this.settingsRevision,
-						),
-					);
-				}
+				this.authoredRootSignatures.set(renderedRoot, generatedRubySourceSignature(renderedRoot, this.settingsRevision, 'authored'));
 			} else {
-				this.readingViewPreparedRevisions.delete(renderedRoot);
+				this.authoredRootSignatures.delete(renderedRoot);
 			}
 			if (this.settings.mode === 'dictionary') {
 				this.observeReadingRoot(renderedRoot);
@@ -1537,11 +1495,8 @@ export default class CustomFuriganaPlugin extends Plugin {
 			'scroll',
 			() => {
 				if (Platform.isMobileApp) {
-					if (this.settings.mode === 'dictionary') {
-						this.queueReadingViewProcessing();
-					} else {
-						this.queueMobileAuthoredViewportProcessing();
-					}
+					this.queueMobileAuthoredViewportProcessing();
+					if (this.settings.mode === 'dictionary') this.queueReadingViewProcessing();
 				}
 			},
 			true,
@@ -1549,17 +1504,19 @@ export default class CustomFuriganaPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on('active-leaf-change', () => {
 				this.resetReadingWork();
-				if (Platform.isMobileApp) this.scheduleViewRefresh();
-				else this.queueReadingViewProcessing();
+				this.scheduleViewRefresh(false);
 			}),
 		);
 		this.registerEvent(
 			this.app.workspace.on('file-open', () => {
 				this.resetReadingWork();
-				if (Platform.isMobileApp) this.scheduleViewRefresh();
-				else this.queueReadingViewProcessing();
+				this.scheduleViewRefresh(false);
 			}),
 		);
+		this.registerEvent(this.app.workspace.on('layout-change', () => {
+			if (Platform.isMobileApp) this.queueMobileAuthoredViewportProcessing();
+			this.queueReadingViewProcessing();
+		}));
 		this.app.workspace.onLayoutReady(() => {
 			if (this.isUnloading) return;
 			try {
@@ -1749,20 +1706,24 @@ export default class CustomFuriganaPlugin extends Plugin {
 
 	/** The layout-ready callback can run synchronously during plugin onload,
 	 * and file/leaf events may arrive during an editor transaction. */
-	private scheduleViewRefresh(): void {
-		if (this.isUnloading || this.viewRefreshTimer !== null) return;
+	private scheduleViewRefresh(forcePreview = true): void {
+		if (this.isUnloading) return;
+		this.viewRefreshForcePreview ||= forcePreview;
+		if (this.viewRefreshTimer !== null) return;
 		this.viewRefreshTimer = window.setTimeout(() => {
 			this.viewRefreshTimer = null;
+			const forcePreview = this.viewRefreshForcePreview;
+			this.viewRefreshForcePreview = false;
 			if (this.isUnloading) return;
 			try {
-				this.refreshViews();
+				this.refreshViews(forcePreview);
 			} catch (error) {
 				console.warn('Custom Furigana view refresh failed', error);
 			}
 		}, 0);
 	}
 
-	private refreshViews(): void {
+	private refreshViews(forcePreview: boolean): void {
 		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
 			const view = leaf.view as {
 				containerEl?: HTMLElement;
@@ -1778,13 +1739,14 @@ export default class CustomFuriganaPlugin extends Plugin {
 			try {
 				const editorView = view.editor?.cm;
 				if (editorView && !editorView.composing) editorView.dispatch({});
-				if (!Platform.isMobileApp) view.previewMode?.rerender?.(true);
+				if (!Platform.isMobileApp && forcePreview) view.previewMode?.rerender?.(true);
 			} catch (error) {
 				// A stale or updating Markdown view must not abort plugin startup
 				// or stop the remaining views from refreshing.
 				console.warn('Custom Furigana could not refresh a Markdown view', error);
 			}
 		}
+		if (Platform.isMobileApp) this.queueMobileAuthoredViewportProcessing();
 		if (Platform.isMobileApp && this.settings.mode !== 'dictionary') {
 			for (const preview of Array.from(
 				document.querySelectorAll<HTMLElement>(
@@ -1964,9 +1926,10 @@ export default class CustomFuriganaPlugin extends Plugin {
 
 				const revision = this.settingsRevision;
 				const sourceSignature = generatedRubySourceSignature(root, revision);
-				if (this.readingRootSignatures.get(root) === sourceSignature) continue;
-				const needsFullPreparation =
-					this.readingViewPreparedRevisions.get(root) !== revision;
+				const renderSignature = generatedRubySourceSignature(root, revision, 'all');
+				if (this.readingRootSignatures.get(root) === renderSignature) continue;
+				const needsFullPreparation = this.authoredRootSignatures.get(root) !==
+					generatedRubySourceSignature(root, revision, 'authored');
 				const completed = await this.processRenderedFurigana(
 					root,
 					needsFullPreparation,
@@ -1978,12 +1941,9 @@ export default class CustomFuriganaPlugin extends Plugin {
 					epoch === this.readingEpoch &&
 					revision === this.settingsRevision
 				) {
-					if (completed) {
-						this.readingViewPreparedRevisions.set(root, revision);
-					}
-					const finalSignature = generatedRubySourceSignature(root, revision);
-					if (completed && finalSignature === sourceSignature) {
-						this.readingRootSignatures.set(root, finalSignature);
+					if (completed && generatedRubySourceSignature(root, revision) === sourceSignature) {
+						this.authoredRootSignatures.set(root, generatedRubySourceSignature(root, revision, 'authored'));
+						this.readingRootSignatures.set(root, generatedRubySourceSignature(root, revision, 'all'));
 					}
 				}
 			}
@@ -2009,9 +1969,11 @@ export default class CustomFuriganaPlugin extends Plugin {
 			return;
 		}
 		this.readingViewObserver = new MutationObserver((mutations) => {
-			if (this.isUnloading || this.settings.mode !== 'dictionary') return;
+			if (this.isUnloading) return;
+			const changedRoots = new Set<HTMLElement>();
 			for (const mutation of mutations) {
-				for (const node of Array.from(mutation.addedNodes)) {
+				const nodes = mutation.type === 'characterData' ? [mutation.target] : Array.from(mutation.addedNodes);
+				for (const node of nodes) {
 					const element = node.instanceOf(HTMLElement)
 						? node
 						: node.parentElement;
@@ -2028,18 +1990,27 @@ export default class CustomFuriganaPlugin extends Plugin {
 						element.matches('.markdown-preview-view') ||
 						element.closest('.markdown-preview-view')
 					) {
-						this.observeReadingRoot(element);
+						changedRoots.add(canonicalReadingRoot(element));
 					}
 					for (const preview of Array.from(
 						element.querySelectorAll<HTMLElement>('.markdown-preview-view'),
 					)) {
-						this.observeReadingRoot(preview);
+						changedRoots.add(preview);
 					}
+				}
+			}
+			for (const root of changedRoots) {
+				if (!root.isConnected || isEditableCodeMirrorContent(root)) continue;
+				if (this.settings.mode === 'dictionary') {
+					this.observeReadingRoot(root);
+				} else {
+					for (const block of renderedBlockRoots(root)) this.prepareAuthoredRootIfNeeded(canonicalReadingRoot(block));
 				}
 			}
 		});
 		this.readingViewObserver.observe(document.body, {
 			childList: true,
+			characterData: true,
 			subtree: true,
 		});
 	}
@@ -2057,48 +2028,41 @@ export default class CustomFuriganaPlugin extends Plugin {
 		}, Platform.isMobileApp ? 300 : 120);
 	}
 
-	private queueMobileAuthoredViewportProcessing(): void {
-		if (
-			this.isUnloading ||
-			!Platform.isMobileApp ||
-			this.settings.mode === 'dictionary'
-		) {
-			return;
-		}
-		if (this.mobileAuthoredTimer !== null) {
-			window.clearTimeout(this.mobileAuthoredTimer);
-		}
+	private queueMobileAuthoredViewportProcessing(delay = 80): void {
+		if (this.isUnloading || !Platform.isMobileApp || this.mobileAuthoredTimer !== null) return;
 		this.mobileAuthoredTimer = window.setTimeout(() => {
 			this.mobileAuthoredTimer = null;
 			this.processMobileAuthoredViewport();
-		}, 220);
+		}, delay);
 	}
 
 	private processMobileAuthoredViewport(): void {
-		if (this.isUnloading || this.settings.mode === 'dictionary') return;
+		if (this.isUnloading) return;
 		const preview = Array.from(
 			document.querySelectorAll<HTMLElement>('.markdown-preview-view'),
-		).find((view) => view.closest('.workspace-leaf.mod-active'));
+		).find((view) => view.closest('.workspace-leaf.mod-active') && view.getClientRects().length > 0);
 		if (!preview) return;
 
 		let processed = 0;
+		let pending = false;
 		for (const root of mobileViewportReadingRoots(preview)) {
-			const signature = generatedRubySourceSignature(
-				root,
-				this.settingsRevision,
-			);
+			const signature = generatedRubySourceSignature(root, this.settingsRevision, 'authored');
 			if (this.authoredRootSignatures.get(root) === signature) continue;
+			if (processed >= MOBILE_AUTHORED_ROOTS_PER_PASS) {
+				pending = true;
+				break;
+			}
 			const complete = this.prepareRenderedBlock(root);
-			const finalSignature = generatedRubySourceSignature(
-				root,
-				this.settingsRevision,
-			);
-			if (complete && finalSignature === signature) {
-				this.authoredRootSignatures.set(root, finalSignature);
+			if (complete) {
+				this.authoredRootSignatures.set(root, generatedRubySourceSignature(root, this.settingsRevision, 'authored'));
+				if (this.settings.mode === 'dictionary') this.observeReadingRoot(root);
+			} else if (generatedRubySourceSignature(root, this.settingsRevision, 'authored') !== signature) {
+				pending = true;
 			}
 			processed += 1;
-			if (processed >= MOBILE_AUTHORED_ROOTS_PER_PASS) break;
 		}
+		// The batch size is a time/memory budget, not a permanent render limit.
+		if (pending) this.queueMobileAuthoredViewportProcessing(16);
 	}
 
 	private processReadingViews(): void {
@@ -2130,14 +2094,32 @@ export default class CustomFuriganaPlugin extends Plugin {
 			const blocks = mobileViewportReadingRoots(preview);
 			let complete = true;
 			for (const block of blocks.slice(0, MOBILE_AUTHORED_ROOTS_PER_PASS)) {
-				complete = this.prepareRenderedBlock(block) && complete;
+				const signature = generatedRubySourceSignature(block, this.settingsRevision, 'authored');
+				if (this.authoredRootSignatures.get(block) === signature) continue;
+				const blockComplete = this.prepareRenderedBlock(block);
+				if (blockComplete) this.authoredRootSignatures.set(block, generatedRubySourceSignature(block, this.settingsRevision, 'authored'));
+				complete = blockComplete && complete;
 			}
+			if (!complete || blocks.length > MOBILE_AUTHORED_ROOTS_PER_PASS) this.queueMobileAuthoredViewportProcessing();
 			return complete && blocks.length <= MOBILE_AUTHORED_ROOTS_PER_PASS;
 		}
-		return this.prepareRenderedBlock(root);
+		return this.prepareAuthoredRootIfNeeded(root);
 	}
 
-	private prepareRenderedBlock(root: HTMLElement): boolean {
+	private prepareAuthoredRootIfNeeded(root: HTMLElement): boolean {
+		if (isEditableCodeMirrorContent(root)) return false;
+		const signature = generatedRubySourceSignature(root, this.settingsRevision, 'authored');
+		if (this.authoredRootSignatures.get(root) === signature) return true;
+		const complete = this.prepareRenderedBlock(root);
+		if (complete) this.authoredRootSignatures.set(root, generatedRubySourceSignature(root, this.settingsRevision, 'authored'));
+		else this.authoredRootSignatures.delete(root);
+		return complete;
+	}
+
+	private prepareRenderedBlock(
+		root: HTMLElement,
+		limit = Platform.isMobileApp ? MOBILE_AUTHORED_RUBY_LIMIT_PER_ROOT : Number.POSITIVE_INFINITY,
+	): boolean {
 		if (root.querySelector('ruby.custom-furigana-auto-ruby')) {
 			this.readingRootSignatures.delete(canonicalReadingRoot(root));
 		}
@@ -2150,12 +2132,7 @@ export default class CustomFuriganaPlugin extends Plugin {
 			);
 		}
 
-		const result = renderAuthoredRuby(
-			root,
-			Platform.isMobileApp
-				? MOBILE_AUTHORED_RUBY_LIMIT_PER_ROOT
-				: Number.POSITIVE_INFINITY,
-		);
+		const result = renderAuthoredRuby(root, limit);
 		return !result.truncated;
 	}
 
@@ -2188,6 +2165,10 @@ export default class CustomFuriganaPlugin extends Plugin {
 			? this.prepareRenderedFurigana(root)
 			: true;
 
+		if (!completed) {
+			this.queueMobileAuthoredViewportProcessing();
+			return false;
+		}
 		if (this.settings.mode !== 'dictionary') return false;
 		let lastYield = performance.now();
 		let automaticRubyCount = 0;

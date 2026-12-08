@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.1.1
+
+- Rebuild Live Preview ruby when Obsidian switches between source and Live Preview modes, including when the document and viewport remain unchanged.
+- Render authored ruby in detached Markdown fragments and distinguish raw braces from rendered ruby when checking cached DOM signatures.
+- Process every mounted mobile Reading View block near the viewport in bounded batches, continuing until authored ruby is complete in all furigana modes.
+- Remove the permanent authored-ruby limit in visible editor ranges and keep authored ruby independent of dictionary work.
+
 ## 4.1.0
 
 - Bundle a compact reading index of 18,002 common Japanese written forms so manual furigana can suggest readings without loading dictionary definitions.
