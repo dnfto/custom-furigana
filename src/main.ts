@@ -76,16 +76,16 @@ const DEFAULT_LIGHT_AUTO_COLORS: Record<JlptLevel, string> = {
 	N5: '#adadad',
 	N4: '#84a98b',
 	N3: '#ffe1ad',
-	N2: '#93c0c8',
-	N1: '#1971c2',
+	N2: '#ffd6d6',
+	N1: '#e794a7',
 	unlisted: '#7048e8',
 };
 const DEFAULT_DARK_AUTO_COLORS: Record<JlptLevel, string> = {
 	N5: '#adadad',
 	N4: '#84a98b',
 	N3: '#ffe1ad',
-	N2: '#ffd6d6',
-	N1: '#e794a7',
+	N2: '#93c0c8',
+	N1: '#1971c2',
 	unlisted: '#b197fc',
 };
 const JLPT_LABEL_KEYS: Record<JlptLevel, TranslationKey> = {

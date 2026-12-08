@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.1.2
+
+- Swap the default light and dark N1/N2 furigana colors.
+
 ## 4.1.1
 
 - Rebuild Live Preview ruby when Obsidian switches between source and Live Preview modes, including when the document and viewport remain unchanged.

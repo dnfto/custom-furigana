@@ -42,13 +42,13 @@ ruby.custom-furigana-auto-ruby[data-jlpt="N3"] {
 }
 
 ruby.custom-furigana-auto-ruby[data-jlpt="N2"] {
-	--custom-furigana-auto-light: var(--custom-furigana-light-n2-color, #93c0c8);
-	--custom-furigana-auto-dark: var(--custom-furigana-dark-n2-color, #ffd6d6);
+	--custom-furigana-auto-light: var(--custom-furigana-light-n2-color, #ffd6d6);
+	--custom-furigana-auto-dark: var(--custom-furigana-dark-n2-color, #93c0c8);
 }
 
 ruby.custom-furigana-auto-ruby[data-jlpt="N1"] {
-	--custom-furigana-auto-light: var(--custom-furigana-light-n1-color, #1971c2);
-	--custom-furigana-auto-dark: var(--custom-furigana-dark-n1-color, #e794a7);
+	--custom-furigana-auto-light: var(--custom-furigana-light-n1-color, #e794a7);
+	--custom-furigana-auto-dark: var(--custom-furigana-dark-n1-color, #1971c2);
 }
 
 ruby.custom-furigana-auto-ruby[data-jlpt="unlisted"] {
@@ -214,13 +214,13 @@ body.theme-dark .cm-content .custom-furigana-editor-auto::after {
 }
 
 .cm-content .custom-furigana-editor-auto[data-jlpt="N2"] {
-	--custom-furigana-auto-light: var(--custom-furigana-light-n2-color, #93c0c8);
-	--custom-furigana-auto-dark: var(--custom-furigana-dark-n2-color, #ffd6d6);
+	--custom-furigana-auto-light: var(--custom-furigana-light-n2-color, #ffd6d6);
+	--custom-furigana-auto-dark: var(--custom-furigana-dark-n2-color, #93c0c8);
 }
 
 .cm-content .custom-furigana-editor-auto[data-jlpt="N1"] {
-	--custom-furigana-auto-light: var(--custom-furigana-light-n1-color, #1971c2);
-	--custom-furigana-auto-dark: var(--custom-furigana-dark-n1-color, #e794a7);
+	--custom-furigana-auto-light: var(--custom-furigana-light-n1-color, #e794a7);
+	--custom-furigana-auto-dark: var(--custom-furigana-dark-n1-color, #1971c2);
 }
 
 .cm-content .custom-furigana-editor-auto[data-jlpt="unlisted"] {
