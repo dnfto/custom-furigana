@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.1.0
+
+- Bundle a compact reading index of 18,002 common Japanese written forms so manual furigana can suggest readings without loading dictionary definitions.
+- Open dictionary results immediately, then load detailed definitions asynchronously; retain instant readings if the detailed lookup fails.
+- Reuse recent automatic readings for manual suggestions, and bound the result and mobile shard caches.
+- Prepare mobile dictionary files sequentially in the background without decoding the whole dictionary; pause preparation during active lookup or when the app is hidden.
+- Protect IME composition and prevent delayed dictionary selection from replacing changed editor text.
+
 ## 4.0.15
 
 - Use Obsidian-compatible window APIs for dictionary timers and existing index access, including popout windows.

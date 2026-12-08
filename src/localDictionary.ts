@@ -3,6 +3,7 @@ import { Platform, type Plugin } from 'obsidian';
 
 import { isLocalDictionaryEntry, type LocalDictionaryEntry } from './dictionaryTypes';
 import { ExistingDictionaryIndex } from './existingDictionaryIndex';
+import { MobileDictionaryCache } from './mobileDictionaryCache';
 import { ensureDataFile } from './remoteData';
 
 export type { LocalDictionaryEntry } from './dictionaryTypes';
@@ -85,9 +86,11 @@ export class LocalDictionary {
 	private tokenizerIdleTimer: number | null = null;
 	private koreanDictionary: KoreanDictionary = {};
 	private koreanDictionaryPromise: Promise<void> | null = null;
-	private readonly shardCache = new Map<number, DictionaryShard>();
-	private readonly pendingShards = new Map<number, Promise<DictionaryShard>>();
-	private shardTail: Promise<void> = Promise.resolve();
+	private readonly shardCache = new MobileDictionaryCache<DictionaryShard>(index => this.readShard(index));
+	private preparationTimer: number | null = null;
+	private preparationIndex = -1;
+	private preparing = false;
+	private lookupCount = 0;
 
 	constructor(private readonly plugin: Plugin) {}
 
@@ -98,7 +101,10 @@ export class LocalDictionary {
 	// Readiness means a lookup can start. No file, network, database or tokenizer
 	// work is needed to activate the plugin on either platform.
 	initialize(): void {
-		if (!this.stopped) this.status = 'ready';
+		if (!this.stopped) {
+			this.status = 'ready';
+			if (this.isMobileMode) this.schedulePreparation(3000);
+		}
 	}
 
 	destroy(): void {
@@ -109,11 +115,22 @@ export class LocalDictionary {
 		this.tokenizerIdleTimer = null;
 		this.tokenizer = null;
 		this.koreanDictionary = {};
-		this.shardCache.clear();
-		this.pendingShards.clear();
+		if (this.preparationTimer !== null) window.clearTimeout(this.preparationTimer);
+		this.preparationTimer = null;
+		this.shardCache.destroy();
 	}
 
 	async lookup(query: string): Promise<LookupResult> {
+		this.assertReady();
+		this.lookupCount++;
+		try {
+			return await this.lookupNow(query);
+		} finally {
+			this.lookupCount--;
+		}
+	}
+
+	private async lookupNow(query: string): Promise<LookupResult> {
 		this.assertReady();
 		const entries = await this.lookupExact(query);
 		this.assertReady();
@@ -245,29 +262,43 @@ export class LocalDictionary {
 		return payload.entries ?? {};
 	}
 
-	private async lookupShard(query: string): Promise<LocalDictionaryEntry[]> {
-		const index = this.shardIndex(query);
-		let shard = this.shardCache.get(index);
-		if (!shard) {
-			let pending = this.pendingShards.get(index);
-			if (!pending) {
-				pending = this.shardTail.then(() => this.readShard(index));
-				this.shardTail = pending.then(() => undefined, () => undefined);
-				this.pendingShards.set(index, pending);
-			}
-			try {
-				shard = await pending;
-			} finally {
-				if (this.pendingShards.get(index) === pending) this.pendingShards.delete(index);
-			}
-			this.assertReady();
-			this.shardCache.set(index, shard);
-			while (this.shardCache.size > 1) {
-				const oldest = this.shardCache.keys().next();
-				if (oldest.done) break;
-				this.shardCache.delete(oldest.value);
-			}
+	/** Prepare files on disk only, without decoding the full English dictionary. */
+	private schedulePreparation(ms = 1000): void {
+		if (this.stopped || this.preparationIndex >= LOOKUP_SHARD_COUNT || this.preparationTimer !== null) return;
+		this.preparationTimer = window.setTimeout(() => {
+			this.preparationTimer = null;
+			void this.prepareNext();
+		}, ms);
+	}
+
+	private async prepareNext(): Promise<void> {
+		if (this.stopped || this.preparing) return;
+		if (document.hidden || this.lookupCount || this.shardCache.busy) {
+			this.schedulePreparation();
+			return;
 		}
+		this.preparing = true;
+		try {
+			if (this.preparationIndex < 0) {
+				await this.ensureKoreanDictionary();
+			} else {
+				const filename = `mobile/jmdict-${String(this.preparationIndex).padStart(2, '0')}.json.gz`;
+				await ensureDataFile(this.plugin, filename);
+			}
+			this.preparationIndex++;
+		} catch (error) {
+			if (!this.stopped) console.warn('Custom Furigana background dictionary preparation paused', error);
+			this.schedulePreparation(60_000);
+			return;
+		} finally {
+			this.preparing = false;
+		}
+		this.schedulePreparation();
+	}
+
+	private async lookupShard(query: string): Promise<LocalDictionaryEntry[]> {
+		const shard = await this.shardCache.get(this.shardIndex(query));
+		this.assertReady();
 		const entries = shard[query];
 		return Array.isArray(entries) ? entries.filter(isLocalDictionaryEntry) : [];
 	}

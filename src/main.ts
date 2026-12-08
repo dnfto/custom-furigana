@@ -40,6 +40,7 @@ import {
 import { LocalDictionary } from './localDictionary';
 import { createModeCommands, MODE_OPTIONS, type FuriganaMode } from './modeCommands';
 import { annotateWithFurigana } from './readingAlignment';
+import { quickReadings } from './quickReadings';
 import {
 	renderedBlockContainsRawRuby,
 	renderedTextParts,
@@ -883,8 +884,17 @@ function createLivePreviewExtension(plugin: CustomFuriganaPlugin) {
 	);
 }
 
+function selectionIsCurrent(editor: Editor, word: string, from: EditorPosition, to: EditorPosition): boolean {
+	const currentFrom = editor.getCursor('from');
+	const currentTo = editor.getCursor('to');
+	return currentFrom.line === from.line && currentFrom.ch === from.ch &&
+		currentTo.line === to.line && currentTo.ch === to.ch && editor.getSelection() === word;
+}
+
 class FuriganaInputModal extends Modal {
 	private reading = '';
+	private readonly from: EditorPosition;
+	private readonly to: EditorPosition;
 
 	constructor(
 		private readonly plugin: CustomFuriganaPlugin,
@@ -892,6 +902,8 @@ class FuriganaInputModal extends Modal {
 		private readonly selection: string,
 	) {
 		super(plugin.app);
+		this.from = editor.getCursor('from');
+		this.to = editor.getCursor('to');
 	}
 
 	onOpen(): void {
@@ -910,9 +922,20 @@ class FuriganaInputModal extends Modal {
 					this.reading = text.getValue().trim();
 				});
 				text.inputEl.addEventListener('keydown', (event) => {
-					if (event.key === 'Enter') this.submit();
+					if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) this.submit();
 				});
-				window.setTimeout(() => text.inputEl.focus(), 0);
+				const suggestions = this.plugin.suggestReadings(this.selection);
+				if (suggestions.length) {
+					const row = this.contentEl.createDiv({ cls: 'custom-furigana-quick-readings' });
+					for (const reading of suggestions) {
+						const button = row.createEl('button', { text: reading, attr: { type: 'button' } });
+						button.addEventListener('click', () => {
+							text.setValue(reading);
+							this.reading = reading;
+						});
+					}
+				}
+				if (!Platform.isMobileApp) text.inputEl.focus();
 			});
 
 		new Setting(this.contentEl)
@@ -932,6 +955,11 @@ class FuriganaInputModal extends Modal {
 			new Notice(this.plugin.t('readingRequired'));
 			return;
 		}
+		if (!this.plugin.isPluginActive() || !selectionIsCurrent(this.editor, this.selection, this.from, this.to)) {
+			new Notice(this.plugin.t('selectionChanged'));
+			this.close();
+			return;
+		}
 		this.editor.replaceSelection(
 			annotateWithFurigana(this.selection, this.selection, this.reading),
 		);
@@ -946,15 +974,23 @@ class FuriganaInputModal extends Modal {
 class DictionaryModal extends Modal {
 	private selectedIndex = 0;
 	private resultElements: HTMLElement[] = [];
-	private readonly candidates: DictionaryCandidate[];
+	private candidates: DictionaryCandidate[];
+	private readonly from: EditorPosition;
+	private readonly to: EditorPosition;
+	private opened = false;
+	private list!: HTMLElement;
+	private status!: HTMLElement;
 
 	constructor(
 		private readonly plugin: CustomFuriganaPlugin,
 		private readonly editor: Editor,
 		private readonly original: string,
 		candidates: DictionaryCandidate[],
+		private readonly loadDetails: () => Promise<DictionaryCandidate[]>,
 	) {
 		super(plugin.app);
+		this.from = editor.getCursor('from');
+		this.to = editor.getCursor('to');
 		this.candidates = deduplicateDictionaryCandidates(candidates);
 	}
 
@@ -968,9 +1004,48 @@ class DictionaryModal extends Modal {
 			text: this.plugin.t('lookupHelp'),
 		});
 
-		const list = this.contentEl.createDiv({
-			cls: 'custom-furigana-results',
+		this.opened = true;
+		this.status = this.contentEl.createDiv({ text: this.plugin.t('loadingDetails') });
+		this.list = this.contentEl.createDiv({ cls: 'custom-furigana-results' });
+		this.renderCandidates();
+		// Paint the quick results before reading any heavy dictionary shard.
+		window.setTimeout(() => {
+			if (!this.opened || !this.plugin.isPluginActive()) return;
+			void this.loadDetails().then((details) => {
+				if (!this.opened || !this.plugin.isPluginActive()) return;
+				if (details.length) {
+					this.candidates = deduplicateDictionaryCandidates([...this.candidates, ...details]).slice(0, this.plugin.settings.maxDictionaryResults);
+					this.renderCandidates();
+				}
+				this.status.setText(this.candidates.length ? '' : this.plugin.t('notFound', { query: this.original }));
+			}, (error) => {
+				if (!this.opened || !this.plugin.isPluginActive()) return;
+				console.warn('Custom Furigana dictionary details unavailable', error);
+				this.status.setText(this.plugin.t('lookupFailed'));
+			});
+		}, 0);
+		this.scope.register([], 'ArrowDown', (event) => {
+			event.preventDefault();
+			this.select(this.selectedIndex + 1);
+			return false;
 		});
+		this.scope.register([], 'ArrowUp', (event) => {
+			event.preventDefault();
+			this.select(this.selectedIndex - 1);
+			return false;
+		});
+		this.scope.register([], 'Enter', (event) => {
+			if (event.isComposing || event.keyCode === 229) return;
+			event.preventDefault();
+			this.insert(this.selectedIndex);
+			return false;
+		});
+	}
+
+	private renderCandidates(): void {
+		this.list.empty();
+		this.resultElements = [];
+		const list = this.list;
 
 		this.candidates.forEach((candidate, index) => {
 			const result = list.createEl('button', {
@@ -988,7 +1063,7 @@ class DictionaryModal extends Modal {
 
 			const badges = [
 				...(candidate.isCommon ? [this.plugin.t('common')] : []),
-				...(this.plugin.settings.uiLanguage === 'ko'
+				...(candidate.definitions.length && this.plugin.settings.uiLanguage === 'ko'
 					? [
 							candidate.definitionLanguage === 'ko'
 								? this.plugin.t('koreanDefinition')
@@ -1020,22 +1095,7 @@ class DictionaryModal extends Modal {
 			this.resultElements.push(result);
 		});
 
-		this.select(0);
-		this.scope.register([], 'ArrowDown', (event) => {
-			event.preventDefault();
-			this.select(this.selectedIndex + 1);
-			return false;
-		});
-		this.scope.register([], 'ArrowUp', (event) => {
-			event.preventDefault();
-			this.select(this.selectedIndex - 1);
-			return false;
-		});
-		this.scope.register([], 'Enter', (event) => {
-			event.preventDefault();
-			this.insert(this.selectedIndex);
-			return false;
-		});
+		this.select(this.selectedIndex);
 	}
 
 	private select(index: number): void {
@@ -1050,6 +1110,11 @@ class DictionaryModal extends Modal {
 	private insert(index: number): void {
 		const candidate = this.candidates[index];
 		if (!candidate) return;
+		if (!this.plugin.isPluginActive() || !selectionIsCurrent(this.editor, this.original, this.from, this.to)) {
+			new Notice(this.plugin.t('selectionChanged'));
+			this.close();
+			return;
+		}
 		this.editor.replaceSelection(
 			annotateWithFurigana(this.original, candidate.word, candidate.reading),
 		);
@@ -1057,6 +1122,7 @@ class DictionaryModal extends Modal {
 	}
 
 	onClose(): void {
+		this.opened = false;
 		this.contentEl.empty();
 	}
 }
@@ -2250,39 +2316,36 @@ export default class CustomFuriganaPlugin extends Plugin {
 		return null;
 	}
 
-	private async lookupAndInsert(editor: Editor): Promise<void> {
+	isPluginActive(): boolean {
+		return !this.isUnloading;
+	}
+
+	suggestReadings(word: string): string[] {
+		return quickReadings(word, this.autoFurigana?.cachedWordReading(word));
+	}
+
+	private lookupAndInsert(editor: Editor): void {
+		if (this.isUnloading) return;
 		const query = this.ensureJapaneseSelection(editor);
 		if (!query) {
 			new Notice(this.t('selectJapanese'));
 			return;
 		}
-		if (this.localDictionary.status !== 'ready') {
-			new Notice(
-				this.t('dictionaryNotReady', { status: this.dictionaryStatusText() }),
-			);
-			return;
-		}
-
-		try {
-			new Notice(this.t('lookupInProgress', { query }), 1800);
-			const candidates = await this.searchDictionary(query);
-			if (this.isUnloading) return;
-			if (candidates.length === 0) {
-				new Notice(this.t('notFound', { query }));
-				return;
-			}
-			new DictionaryModal(this, editor, query, candidates).open();
-		} catch (error) {
-			if (this.isUnloading) return;
-			console.error('Custom Furigana dictionary lookup failed', error);
-			new Notice(this.t('lookupFailed'));
-		}
+		const quick: DictionaryCandidate[] = this.suggestReadings(query).slice(0, this.settings.maxDictionaryResults).map((reading) => ({
+			word: query, reading, definitions: [], partsOfSpeech: [], definitionLanguage: 'en',
+			isCommon: false, jlpt: [],
+		}));
+		new DictionaryModal(this, editor, query, quick, () => this.searchDictionary(query)).open();
 	}
 
 	private async searchDictionary(query: string): Promise<DictionaryCandidate[]> {
 		const cacheKey = `${this.settings.uiLanguage}\u0000${query}`;
 		const cached = this.dictionaryCache.get(cacheKey);
-		if (cached) return cached;
+		if (cached) {
+			this.dictionaryCache.delete(cacheKey);
+			this.dictionaryCache.set(cacheKey, cached);
+			return cached;
+		}
 		const result = await this.localDictionary.lookup(query);
 		if (this.settings.uiLanguage === 'ko') {
 			await this.localDictionary.ensureKoreanDictionary();
@@ -2355,7 +2418,10 @@ export default class CustomFuriganaPlugin extends Plugin {
 			0,
 			this.settings.maxDictionaryResults,
 		);
-		this.dictionaryCache.set(cacheKey, limited);
+		if (!this.isUnloading) {
+			this.dictionaryCache.set(cacheKey, limited);
+			while (this.dictionaryCache.size > 64) this.dictionaryCache.delete(this.dictionaryCache.keys().next().value!);
+		}
 		return limited;
 	}
 }

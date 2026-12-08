@@ -22,7 +22,14 @@ async function ensureFolders(plugin: Plugin, relativePath: string): Promise<void
 	let folder = '';
 	for (const part of parts) {
 		folder = folder ? `${folder}/${part}` : part;
-		if (!(await adapter.exists(folder))) await adapter.mkdir(folder);
+		if (!(await adapter.exists(folder))) {
+			try {
+				await adapter.mkdir(folder);
+			} catch (error) {
+				// Foreground lookup and background preparation may create the same folder.
+				if (!(await adapter.exists(folder))) throw error;
+			}
+		}
 	}
 }
 

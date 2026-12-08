@@ -105,7 +105,7 @@ for (const mobile of [false, true]) {
 		assert.deepEqual(await factory.databases(), [], 'missing desktop index is not created');
 		assert.deepEqual((await dictionary.lookup('こんにちは')).entries, [greeting]);
 		await dictionary.lookup('食べる');
-		assert.equal(reads.filter((file) => file === 'mobile/jmdict-26.json.gz').length, 2, 'cache holds only one shard');
+		assert.equal(reads.filter((file) => file === 'mobile/jmdict-26.json.gz').length, 1, 'cache retains two recent shards');
 		await dictionary.ensureKoreanDictionary();
 		assert.deepEqual(dictionary.lookupKorean('食べる')?.definitions, ['먹다']);
 		if (mobile) {
@@ -113,6 +113,33 @@ for (const mobile of [false, true]) {
 			assert(!reads.some((file) => file.endsWith('.dat.gz')), 'mobile never loads the tokenizer');
 		}
 	} finally { dictionary.destroy(); }
+}
+
+// Idle preparation reads only the small Korean dictionary and checks one English
+// file per pass; neither a hidden app nor startup inflates English shards.
+Platform.isMobileApp = true;
+setFactory(new IDBFactory());
+const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+const visibility = { hidden: true };
+Object.defineProperty(globalThis, 'document', { value: visibility, configurable: true });
+fixtures.set('mobile/jmdict-00.json.gz', gzip({ entries: {} }));
+const prepared = makePlugin();
+const preparingDictionary = new LocalDictionary(prepared.plugin);
+preparingDictionary.initialize();
+const prepareNext = () => (preparingDictionary as unknown as { prepareNext(): Promise<void> }).prepareNext();
+try {
+	await prepareNext();
+	assert.deepEqual(prepared.checks, [], 'hidden app pauses preparation');
+	visibility.hidden = false;
+	await prepareNext();
+	assert.deepEqual(prepared.reads, ['wiktionary-ja-ko-2026-10-01.json.gz']);
+	await prepareNext();
+	assert(prepared.checks.some(path => path.endsWith('mobile/jmdict-00.json.gz')));
+	assert.deepEqual(prepared.reads, ['wiktionary-ja-ko-2026-10-01.json.gz'], 'English preparation does not inflate a shard');
+} finally {
+	preparingDictionary.destroy();
+	if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument);
+	else Reflect.deleteProperty(globalThis, 'document');
 }
 
 Platform.isMobileApp = false;

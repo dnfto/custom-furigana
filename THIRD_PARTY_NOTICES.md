@@ -5,7 +5,7 @@ The local dictionary feature uses data derived from the following projects.
 ## JMdict/EDICT
 
 Copyright © 2000–2026 Electronic Dictionary Research and Development Group.
-The `jmdict-eng-3.6.2.json.gz` release asset downloaded by the plugin is distributed under the Creative Commons Attribution-ShareAlike 4.0 International license. The JSON conversion is provided by `jmdict-simplified`.
+The `jmdict-eng-3.6.2.json.gz` release asset downloaded by the plugin is distributed under the Creative Commons Attribution-ShareAlike 4.0 International license. The JSON conversion is provided by `jmdict-simplified`. The bundled `src/commonReadings.ts` index is derived from this same JMdict data by retaining common kanji written forms and their applicable kana readings, deduplicating and sorting the records. The derived index is distributed under CC BY-SA 4.0.
 
 - https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project
 - https://creativecommons.org/licenses/by-sa/4.0/

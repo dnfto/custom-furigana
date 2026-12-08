@@ -147,6 +147,7 @@ export function mergeCompoundAutomaticMatches(
 export class AutoFuriganaEngine {
 	private readonly cache = new Map<number, AutoReadingShard>();
 	private readonly pending = new Map<number, Promise<AutoReadingShard>>();
+	private readonly wordReadings = new Map<string, string>();
 	private readonly textCache = new Map<string, AutoRubyMatch[]>();
 	private readonly failedMobileShards = new Map<number, number>();
 	private textCacheCharacters = 0;
@@ -154,6 +155,10 @@ export class AutoFuriganaEngine {
 	private annotationGeneration = 0;
 
 	constructor(private readonly plugin: Plugin) {}
+
+	cachedWordReading(word: string): string | null {
+		return this.wordReadings.get(word) ?? null;
+	}
 
 	annotateText(text: string, offset = 0): Promise<AutoRubyMatch[]> {
 		if (!Platform.isMobileApp) return this.annotateTextNow(text, offset);
@@ -209,6 +214,7 @@ export class AutoFuriganaEngine {
 		this.cache.clear();
 		this.pending.clear();
 		this.textCache.clear();
+		this.wordReadings.clear();
 		this.failedMobileShards.clear();
 		this.textCacheCharacters = 0;
 	}
@@ -292,6 +298,13 @@ export class AutoFuriganaEngine {
 						.join(''),
 				);
 				if (resolvedReading) {
+					// Reuse recent automatic whole-word lookups for authored ruby.
+					// Context-dependent single-kanji 来 must not be cached as an isolated word.
+					if (base !== '来' && base.length <= 64) {
+						this.wordReadings.delete(base);
+						this.wordReadings.set(base, resolvedReading);
+						while (this.wordReadings.size > 512) this.wordReadings.delete(this.wordReadings.keys().next().value!);
+					}
 					matches.push(
 						...alignAutomaticReading(
 							base,

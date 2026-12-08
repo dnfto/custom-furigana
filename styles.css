@@ -239,3 +239,10 @@ body.custom-furigana-mode-hidden .custom-furigana-editor-ruby > rt {
 		display: none;
 	}
 }
+
+.custom-furigana-quick-readings {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 12px;
+}

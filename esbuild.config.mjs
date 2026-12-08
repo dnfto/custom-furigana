@@ -25,6 +25,7 @@ const context = await esbuild.context({
   external,
   format: 'cjs',
   target: 'es2021',
+  charset: 'utf8',
   logLevel: 'info',
   minify: production,
   sourcemap: production ? false : 'inline',

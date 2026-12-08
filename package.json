@@ -1,6 +1,6 @@
 {
   "name": "custom-furigana",
-  "version": "4.0.15",
+  "version": "4.1.0",
   "private": true,
   "description": "Automatic and authored Japanese furigana with JLPT colors and local dictionaries.",
   "author": "dnfto",
@@ -12,6 +12,7 @@
   "scripts": {
     "build": "node esbuild.config.mjs production",
     "build:korean-dictionary": "node scripts/build-korean-dictionary.mjs",
+    "build:reading-index": "node scripts/build-reading-index.mjs",
     "build:mobile-dictionary": "node scripts/build-mobile-dictionary.mjs",
     "build:auto-readings": "node scripts/build-auto-readings.mjs",
     "build:jlpt-levels": "node scripts/build-jlpt-levels.mjs",
